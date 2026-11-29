@@ -53,6 +53,10 @@ pub fn tr(key: &str) -> &'static str {
         }
         "voice-listening" => ("Speak now…", "Говорите…", "Jetzt sprechen…"),
         "voice-processing" => ("Recognising…", "Распознаю…", "Wird erkannt…"),
+        "voice-silent" => {
+            ("The microphone gives no sound", "Микрофон не даёт звука", "Das Mikrofon liefert keinen Ton")
+        }
+        "voice-nothing" => ("No speech heard", "Речь не услышана", "Keine Sprache gehört"),
         _ => return "?",
     };
     match l {
