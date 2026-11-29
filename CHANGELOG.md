@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.0.0-rc.4 – fourth release candidate
+
+Voice typing with quiet microphones, reported from an FLX1.
 
 - Voice typing works with quiet microphones. On an FLX1 speech at arm's
   length reaches about -55 dBFS, 25 dB below the FLX1s and far below the
