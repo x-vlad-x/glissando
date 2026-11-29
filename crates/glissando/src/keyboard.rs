@@ -931,11 +931,20 @@ impl Keyboard {
                     let ops = self.engine.insert_raw(&text);
                     self.push_ops(ops);
                     self.update_autoshift();
+                } else if was_active {
+                    // Closing the strip without a word looks like a failure
+                    // nobody explains.
+                    self.strip_message = Some((crate::i18n::tr("voice-nothing").to_string(), true));
                 }
             }
             "error" => {
                 self.voice = None;
                 self.strip_message = Some((rest.to_string(), true));
+            }
+            "silent" => {
+                if self.voice.take().is_some() {
+                    self.strip_message = Some((crate::i18n::tr("voice-silent").to_string(), true));
+                }
             }
             "end" => self.voice = None,
             _ => {}
@@ -1742,6 +1751,26 @@ mod tests {
         kb.touch_up(1, x - 60.0, y, 1200);
         let navs = kb.take_actions().into_iter().filter(|a| matches!(a, Action::Nav(NavKey::Left))).count();
         assert!(navs >= 3, "{navs}");
+    }
+
+    #[test]
+    fn voice_without_text_says_so() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.start_voice();
+        kb.voice_event("listening");
+        kb.voice_event("text ");
+        assert_eq!(kb.voice, None);
+        assert_eq!(kb.strip_message, Some((crate::i18n::tr("voice-nothing").to_string(), true)));
+        kb.start_voice();
+        kb.voice_event("silent");
+        assert_eq!(kb.voice, None);
+        assert_eq!(kb.strip_message, Some((crate::i18n::tr("voice-silent").to_string(), true)));
+        // A cancelled recording stays quiet.
+        kb.strip_message = None;
+        kb.start_voice();
+        kb.strip_tap(StripTap::VoiceCancel);
+        kb.voice_event("text ");
+        assert_eq!(kb.strip_message, None);
     }
 
     #[test]

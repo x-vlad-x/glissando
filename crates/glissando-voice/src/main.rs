@@ -8,6 +8,7 @@
 //!
 //! Protocol (one line per message on stdout):
 //!   `listening` · `level <0..1>` · `processing` · `text <utf8>` · `error <msg>`
+//!   · `silent` (the microphone delivered only digital silence)
 //! stdin: `stop` (or EOF) ends recording and transcribes; `cancel` aborts.
 
 use std::io::{BufRead, Read, Write};
@@ -36,6 +37,144 @@ fn recorders() -> Vec<Vec<String>> {
         ["pw-record", "--format", "s16", "--rate", &r, "--channels", "1", "-"].iter().map(|s| s.to_string()).collect(),
         ["arecord", "-q", "-f", "S16_LE", "-r", &r, "-c", "1", "-t", "raw"].iter().map(|s| s.to_string()).collect(),
     ]
+}
+
+/// Speech is at least this far (+9.5 dB) above the quietest window heard
+/// so far. On the FLX1s the background varies by up to 2.5 times.
+const ABOVE_FLOOR: f64 = 3.0;
+/// The quietest window counts as at least this loud (about -70 dBFS), so a
+/// moment of digital silence does not turn every sound into speech. It is
+/// far below the background of real microphones: on an FLX1 the room gives
+/// about -64 dBFS and speech at arm's length about -55 dBFS, 25 dB below the
+/// FLX1s. Whisper recognises speech that quiet as well as loud speech.
+const FLOOR_MIN: f64 = 0.0003;
+/// A window this loud (-20 dBFS) is speech whatever came before.
+const LOUD: f64 = 0.1;
+/// Consecutive loud windows that start speech, so a click or a cough alone
+/// does not.
+const ONSET_WINDOWS: u32 = 2;
+/// Sound in the first moments is the tap on the screen.
+const IGNORE_START: Duration = Duration::from_millis(300);
+const END_SILENCE: Duration = Duration::from_millis(1600);
+const NO_SPEECH_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Decides from the loudness of successive 100 ms windows when speech has
+/// started and when it has ended. Loudness is judged against the background
+/// heard during this recording rather than against a fixed level, because
+/// phone microphones differ by tens of decibels.
+#[derive(Default)]
+struct Endpointer {
+    floor: Option<f64>,
+    loud_run: u32,
+    speech: bool,
+    quiet_since: Option<Duration>,
+}
+
+impl Endpointer {
+    fn threshold(&self) -> f64 {
+        self.floor.map_or(LOUD, |f| (f.max(FLOOR_MIN) * ABOVE_FLOOR).min(LOUD))
+    }
+
+    /// Takes the RMS (0..1) of the next window, or `None` when no audio
+    /// arrived, and returns whether to keep recording.
+    fn feed(&mut self, rms: Option<f64>, elapsed: Duration) -> bool {
+        let loud = match rms {
+            Some(r) => {
+                let loud = r >= self.threshold() && elapsed > IGNORE_START;
+                self.floor = Some(self.floor.map_or(r, |f| f.min(r)));
+                loud
+            }
+            None => false,
+        };
+        if loud {
+            self.loud_run += 1;
+            if self.loud_run >= ONSET_WINDOWS {
+                self.speech = true;
+            }
+            self.quiet_since = None;
+            return true;
+        }
+        self.loud_run = 0;
+        if self.speech {
+            let since = *self.quiet_since.get_or_insert(elapsed);
+            return elapsed - since <= END_SILENCE;
+        }
+        elapsed <= NO_SPEECH_TIMEOUT
+    }
+}
+
+/// Level for the keyboard's meter: -60..-20 dBFS mapped to 0..1, so that a
+/// quiet voice still moves it visibly.
+fn meter_level(rms: f64) -> f64 {
+    if rms <= 0.0 {
+        return 0.0;
+    }
+    ((20.0 * rms.log10() + 60.0) / 40.0).clamp(0.0, 1.0)
+}
+
+/// Peak at or below this (about -72 dBFS) is no sound at all: the FLX1s
+/// microphone in a quiet room peaks at about 300.
+const SILENT_PEAK: u16 = 8;
+
+fn is_digital_silence(samples: &[i16]) -> bool {
+    samples.iter().all(|s| s.unsigned_abs() <= SILENT_PEAK)
+}
+
+fn rms(samples: &[i16]) -> Option<f64> {
+    if samples.is_empty() {
+        return None;
+    }
+    Some((samples.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / samples.len() as f64).sqrt() / 32768.0)
+}
+
+/// Starts `cmd` and copies its samples into `samples` until `done` is set.
+/// Returns the recorder once it has delivered audio: some tools start
+/// fine and then exit or stay silent (pw-record on FuriOS, where PipeWire
+/// runs beside PulseAudio without a microphone, prints 24 bytes and exits).
+fn start_recorder(
+    cmd: &[String],
+    samples: &Arc<Mutex<Vec<i16>>>,
+    done: &Arc<AtomicBool>,
+) -> Option<std::process::Child> {
+    let mut child = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let ended = Arc::new(AtomicBool::new(false));
+    let (s2, d2, e2) = (samples.clone(), done.clone(), ended.clone());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 3200];
+        let mut carry: Option<u8> = None;
+        while !d2.load(Ordering::Relaxed) {
+            match out.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut bytes: Vec<u8> = carry.take().into_iter().collect();
+                    bytes.extend_from_slice(&buf[..n]);
+                    if bytes.len() % 2 == 1 {
+                        carry = bytes.pop();
+                    }
+                    let mut s = s2.lock().unwrap();
+                    s.extend(bytes.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])));
+                }
+            }
+        }
+        e2.store(true, Ordering::Relaxed);
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !ended.load(Ordering::Relaxed) {
+        if samples.lock().unwrap().len() >= (RATE / 10) as usize {
+            return Some(child);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -279,8 +418,9 @@ fn main() {
         let _ = ctl_tx.send("cancel".into());
     });
     // Start a recorder.
-    let samples: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::new()));
     let done = Arc::new(AtomicBool::new(false));
+    let mut samples: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut rec = None;
     if let Some(f) = &args.input {
         // Simulated microphone for tests: real-time playback of a raw file.
         let data = std::fs::read(f).unwrap_or_default();
@@ -297,55 +437,28 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
-    }
-    let mut child = None;
-    let recs = if args.input.is_some() { Vec::new() } else { recorders() };
-    for cmd in recs {
-        if let Ok(c) = Command::new(&cmd[0])
-            .args(&cmd[1..])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            child = Some(c);
-            break;
-        }
-    }
-    if child.is_none() && args.input.is_none() {
-        say("error no audio recorder (parecord, pw-record or arecord)");
-        std::process::exit(1);
-    }
-    let mut rec = child;
-    if let Some(r) = rec.as_mut() {
-        let mut out = r.stdout.take().unwrap();
-        let s2 = samples.clone();
-        let d2 = done.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 3200];
-            let mut carry: Option<u8> = None;
-            while !d2.load(Ordering::Relaxed) {
-                match out.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let mut bytes: Vec<u8> = carry.take().into_iter().collect();
-                        bytes.extend_from_slice(&buf[..n]);
-                        if bytes.len() % 2 == 1 {
-                            carry = bytes.pop();
-                        }
-                        let mut s = s2.lock().unwrap();
-                        s.extend(bytes.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])));
-                    }
-                }
+    } else {
+        for cmd in recorders() {
+            // Each attempt gets its own buffer: a failed recorder's reader
+            // may still be running.
+            let attempt = Arc::new(Mutex::new(Vec::new()));
+            if let Some(c) = start_recorder(&cmd, &attempt, &done) {
+                samples = attempt;
+                rec = Some(c);
+                break;
             }
-        });
+        }
+        if rec.is_none() {
+            say("error no audio recorder delivered sound (parecord, pw-record or arecord)");
+            std::process::exit(1);
+        }
     }
     say("listening");
     let start = Instant::now();
     let mut last_level = 0usize;
-    let mut speech = false;
-    let mut silent_since: Option<Instant> = None;
+    let mut endpointer = Endpointer::default();
     let mut cancelled = false;
+    let mut stopped = false;
     loop {
         std::thread::sleep(Duration::from_millis(100));
         match ctl_rx.try_recv() {
@@ -353,31 +466,19 @@ fn main() {
                 cancelled = true;
                 break;
             }
-            Ok(_) => break,
-            Err(_) => {}
-        }
-        let (rms, n) = {
-            let s = samples.lock().unwrap();
-            let win = &s[last_level.min(s.len())..];
-            let rms = if win.is_empty() {
-                0.0
-            } else {
-                (win.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / win.len() as f64).sqrt() / 32768.0
-            };
-            (rms, s.len())
-        };
-        last_level = n;
-        let level = (rms * 8.0).min(1.0);
-        say(&format!("level {level:.2}"));
-        if level > 0.12 && start.elapsed() > Duration::from_millis(300) {
-            speech = true;
-            silent_since = None;
-        } else if speech {
-            let since = *silent_since.get_or_insert_with(Instant::now);
-            if since.elapsed() > Duration::from_millis(1600) {
+            Ok(_) => {
+                stopped = true;
                 break;
             }
-        } else if start.elapsed() > Duration::from_secs(8) {
+            Err(_) => {}
+        }
+        let (window, n) = {
+            let s = samples.lock().unwrap();
+            (rms(&s[last_level.min(s.len())..]), s.len())
+        };
+        last_level = n;
+        say(&format!("level {:.2}", window.map_or(0.0, meter_level)));
+        if !endpointer.feed(window, start.elapsed()) {
             break;
         }
         if start.elapsed() > Duration::from_secs(args.max_seconds) {
@@ -394,7 +495,15 @@ fn main() {
         return;
     }
     let audio = std::mem::take(&mut *samples.lock().unwrap());
-    if !speech || audio.len() < (RATE / 4) as usize {
+    // A real microphone always picks up some noise. Samples that stay at
+    // digital zero mean a muted or unrouted input, which no threshold fixes.
+    if !endpointer.speech && is_digital_silence(&audio) {
+        say("silent");
+        return;
+    }
+    // A tap on stop means the user has spoken, even if too quietly for the
+    // detector: let the speech engine decide.
+    if !(endpointer.speech || stopped) || audio.len() < (RATE / 2) as usize {
         say("text ");
         return;
     }
@@ -456,6 +565,93 @@ mod tests {
         assert_eq!(clean_transcript(" [BLANK_AUDIO]\n Привет,  мир! (music)\n"), "Привет, мир!");
         assert_eq!(clean_transcript(" Редактор субтитров А.Синецкая Корректор А.Егорова"), "");
         assert_eq!(clean_transcript("Hello there. Thanks for watching!"), "Hello there.");
+    }
+
+    /// Feeds 100 ms windows and returns how many were taken before the
+    /// endpointer stopped, and whether it heard speech.
+    fn run(windows: &[Option<f64>]) -> (usize, bool) {
+        let mut e = Endpointer::default();
+        for (i, w) in windows.iter().enumerate() {
+            if !e.feed(*w, Duration::from_millis(100 * (i as u64 + 1))) {
+                return (i + 1, e.speech);
+            }
+        }
+        (windows.len(), e.speech)
+    }
+
+    fn phrase(noise: f64, voice: f64) -> Vec<Option<f64>> {
+        // Background with the usual jitter, 2 s of speech, then background.
+        let jitter = [1.0, 1.4, 0.9, 1.8, 1.1, 1.3];
+        let mut w: Vec<Option<f64>> = (0..10).map(|i| Some(noise * jitter[i % 6])).collect();
+        w.extend((0..20).map(|_| Some(voice)));
+        w.extend((0..90).map(|i| Some(noise * jitter[i % 6])));
+        w
+    }
+
+    #[test]
+    fn hears_a_quiet_voice_over_a_quiet_background() {
+        // Measured on the FLX1s: background around 0.003, far below the old
+        // fixed threshold of 0.015.
+        let (n, speech) = run(&phrase(0.003, 0.01));
+        assert!(speech);
+        assert!((45..=50).contains(&n), "stops 1.6 s after speech: {n}");
+    }
+
+    #[test]
+    fn hears_speech_from_a_very_quiet_microphone() {
+        // Reported from an FLX1: background below 0.0006 (-64 dBFS), speech
+        // 0.0015..0.004 (-56..-48 dBFS).
+        let (n, speech) = run(&phrase(0.00045, 0.0017));
+        assert!(speech);
+        assert!((45..=50).contains(&n), "stops 1.6 s after speech: {n}");
+        assert!(!run(&phrase(0.00045, 0.00045)).1, "its background alone");
+    }
+
+    #[test]
+    fn background_jitter_is_not_speech() {
+        let (n, speech) = run(&phrase(0.003, 0.003));
+        assert!(!speech);
+        assert_eq!(n, 81, "gives up after 8 s");
+    }
+
+    #[test]
+    fn loud_background_needs_a_louder_voice() {
+        assert!(!run(&phrase(0.02, 0.03)).1, "below the loud level and the floor margin");
+        assert!(run(&phrase(0.02, 0.06)).1);
+    }
+
+    #[test]
+    fn loud_speech_from_the_first_moment() {
+        let mut w = vec![Some(0.6); 10];
+        w.extend(vec![None; 30]);
+        let (n, speech) = run(&w);
+        assert!(speech);
+        assert!(n < 30, "missing audio counts as silence: {n}");
+    }
+
+    #[test]
+    fn a_single_click_is_not_speech() {
+        let mut w = vec![Some(0.003); 10];
+        w.push(Some(0.5));
+        w.extend(vec![Some(0.003); 80]);
+        assert!(!run(&w).1);
+    }
+
+    #[test]
+    fn digital_silence() {
+        assert!(is_digital_silence(&[]));
+        assert!(is_digital_silence(&[0, 1, -2, 8, -8]));
+        assert!(!is_digital_silence(&[0, 0, 300, 0]));
+    }
+
+    #[test]
+    fn meter_is_logarithmic() {
+        assert_eq!(meter_level(0.0), 0.0);
+        assert!((meter_level(0.001) - 0.0).abs() < 1e-9);
+        assert!((meter_level(0.01) - 0.5).abs() < 1e-9);
+        assert!((meter_level(0.1) - 1.0).abs() < 1e-9);
+        assert!(meter_level(0.003) > 0.2, "background shows");
+        assert!(meter_level(0.009) - meter_level(0.003) > 0.2, "a quiet voice moves it");
     }
 
     #[test]
