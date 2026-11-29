@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Voice typing works with quiet microphones. On an FLX1 speech at arm's
+  length reaches about -55 dBFS, 25 dB below the FLX1s and far below the
+  fixed level speech had to reach, so the keyboard showed "Speak now…" and
+  then closed without text. Speech is now judged against the background
+  noise of each recording. Thanks to schematic for the report and the
+  measurements from an FLX1
+- When the microphone delivers no sound at all, voice typing says "The
+  microphone gives no sound" instead of "Speak now…" followed by nothing
+- Tapping the microphone again during recording always transcribes what was
+  recorded, even when nothing counted as speech
+- The voice level meter uses a decibel scale, so a quiet voice moves it
+  visibly; it used to show one bar for silence and for quiet speech alike
+- When voice typing ends without text, the suggestion strip says
+  "No speech heard" instead of closing silently
+- A voice recorder that starts but delivers no sound is skipped for the next
+  one. On FuriOS `pw-record` exits after 24 bytes; without `parecord` voice
+  typing would have recorded nothing
+
 ## 1.0.0-rc.3 – third release candidate
 
 Fixes found with 1.0.0-rc.2, among them typing in Flutter apps, and the

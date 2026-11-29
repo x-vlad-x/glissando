@@ -48,10 +48,15 @@ packaging/device/deploy.sh --voice furios
 
 Installs `whisper-cli` and the multilingual Whisper base model (q8_0, 82 MB,
 checksum verified) into the user prefix. The microphone appears in the
-suggestion strip; tap it, speak, and pause (or tap again). On the FLX1s an
-11 s utterance is recognised in about 4 s. Recording uses the first of
-`parecord`, `pw-record` and `arecord` that starts. The audio stays in memory and
-in an unnamed private file in `$XDG_RUNTIME_DIR`, which ends with the helper.
+suggestion strip; tap it, speak, and pause, or tap again to transcribe at
+once. Speech counts from about 9.5 dB above the quietest moment of the
+recording, but never below about -61 dBFS; with no speech for 8 s the strip
+says "No speech heard". Microphones differ a lot: speech at arm's length
+reaches about -30 dBFS on the FLX1s and about -55 dBFS on an FLX1, and
+Whisper recognises both equally well. On the FLX1s an 11 s utterance is
+recognised in about 4 s. Recording uses the first of `parecord`, `pw-record`
+and `arecord` that delivers sound. The audio stays in memory and in an
+unnamed private file in `$XDG_RUNTIME_DIR`, which ends with the helper.
 
 ## System-wide installation (Debian packages)
 
