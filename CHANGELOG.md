@@ -5,6 +5,8 @@
 - The keyboard no longer redraws continuously after running for 49.7 days.
   Its millisecond clock wraps then, and a glide trail could keep the
   keyboard animating, using battery, until the clock wrapped again
+- When the screen the keyboard is shown on goes away, a key held at that
+  moment is released, so it cannot keep repeating
 
 ## 1.0.0-rc.4 – fourth release candidate
 

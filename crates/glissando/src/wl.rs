@@ -1462,7 +1462,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
                 app.request_redraw();
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                app.surface = None;
+                app.destroy_surface();
                 app.user_hidden = true;
             }
             _ => {}
