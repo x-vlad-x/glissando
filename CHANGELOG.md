@@ -11,7 +11,8 @@
   Its millisecond clock wraps then, and a glide trail could keep the
   keyboard animating, using battery, until the clock wrapped again
 - When the screen the keyboard is shown on goes away, a key held at that
-  moment is released, so it cannot keep repeating
+  moment is released, so it cannot keep repeating, and Phosh is told the
+  keyboard is hidden, so the home bar's long press shows it again
 - If the keyboard cannot draw a frame, it keeps the last one on screen and
   logs why, instead of disappearing without a message
 

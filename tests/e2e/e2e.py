@@ -442,6 +442,12 @@ def run_home_bar_toggle(args):
             proxy.call_sync("SetVisible", GLib.Variant("(b)", (not cached(),)), Gio.DBusCallFlags.NONE, -1, None)
             s.wait(lambda: cached() == want, f"Visible {want} in the proxy")
             s.wait(lambda: shown(s) == want, f"keyboard shown={want}")
+        # A surface the compositor closes counts as hidden for Phosh too.
+        proxy.call_sync("SetVisible", GLib.Variant("(b)", (True,)), Gio.DBusCallFlags.NONE, -1, None)
+        s.wait(lambda: cached() is True and shown(s), "shown again")
+        s.swaymsg("output", "*", "disable")
+        s.wait(lambda: not shown(s), "surface released after the output went away")
+        s.wait(lambda: cached() is False, "Visible false after the output went away")
     finally:
         os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
         s.close()

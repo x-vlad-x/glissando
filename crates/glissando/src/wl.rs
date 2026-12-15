@@ -1573,8 +1573,15 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
                 app.request_redraw();
             }
             zwlr_layer_surface_v1::Event::Closed => {
+                // Hidden as if by the user, so Phosh sees `Visible` false.
+                // `forced_visible` is cleared too: keeping it would create a
+                // new surface at once, possibly on the output that just went
+                // away. A keyboard started with `--show --no-dbus` therefore
+                // comes back only when a text field is activated.
                 app.destroy_surface();
                 app.user_hidden = true;
+                app.forced_visible = false;
+                app.update_visibility();
             }
             _ => {}
         }
