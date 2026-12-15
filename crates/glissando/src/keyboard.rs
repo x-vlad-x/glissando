@@ -1509,8 +1509,11 @@ impl Keyboard {
 
     pub fn bench_trail(&mut self, now: u32) {
         let y = self.metrics.strip_height + self.metrics.row_height * 1.5;
-        self.trail =
-            (0..40).map(|i| (10.0 + i as f32 * 8.0, y + (i as f32 * 0.3).sin() * 30.0, now - 200 + i * 5)).collect();
+        self.trail = (0..40)
+            .map(|i| {
+                (10.0 + i as f32 * 8.0, y + (i as f32 * 0.3).sin() * 30.0, now.wrapping_sub(200).wrapping_add(i * 5))
+            })
+            .collect();
         self.trail_fade_from = Some(now);
     }
 
