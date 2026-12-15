@@ -123,6 +123,7 @@ and the icon in `~/.local/share/icons/hicolor/scalable/apps`.
 | seccomp socket restriction under systemd user units | done |
 | typing through input-method-v2 with Stevia stopped (`glissando-trial`) | done by the user (2026-10-26), no errors in the journal |
 | local voice pipeline (recording via PulseAudio under the network ban, whisper.cpp) | done with a recorded sample; live speech at the phone not yet tried |
+| app resizes above the keyboard after `SetVisible` false → true (FuriOS Telephony chat open, 1 s hidden, checked 3 s after showing by the composer's pixels) | 1.0.0-rc.4: stuck in 20 of 35 shows; with the settle repaints: 0 of 50 (2026-12-15, `glissando-trial`) |
 
 ## Manual device checks before a release
 

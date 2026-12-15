@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Apps shrink above the keyboard every time it opens. After the keyboard
+  was hidden and shown again, GTK 4 apps such as Telephony sometimes kept
+  their full height, so the text field stayed under the keyboard until
+  something else redrew the screen. On the FLX1s this happened in 20 of 35
+  shows, and in none of 50 with the fix
+
 ## 1.0.0-rc.4 – fourth release candidate
 
 Voice typing with quiet microphones, reported from an FLX1.

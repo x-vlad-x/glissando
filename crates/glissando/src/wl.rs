@@ -10,7 +10,7 @@ use crate::theme::Theme;
 use crate::vk::{Keymap, MOD_ALT, MOD_CTRL, VkKey};
 use glissando_config::{Config, ThemeMode};
 use glissando_lang::engine::{FieldInfo, Key, Op, Purpose};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
@@ -43,6 +43,63 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 /// answers within about 20 ms on the FLX1s; a finger needs longer to reach
 /// the text and move the cursor.
 const REPLY_WINDOW: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Repaints after each configure of the keyboard surface: `SETTLE_REPAINTS`
+/// of them, `SETTLE_INTERVAL` apart.
+///
+/// Observed on the FLX1s (phoc 0.58, GTK 4.24, FuriOS Telephony): after the
+/// keyboard was hidden and shown again, the app stayed full height under it
+/// in 20 of 35 shows, although phoc had sent it the smaller size. Anything
+/// that repainted the screen, such as a `grim` capture, made the app shrink
+/// at once. One extra capture 150 ms after showing gave 0 stuck shows in 10,
+/// and these repaints 0 in 50.
+///
+/// Presumed cause, not proven: phoc presents the app's resized frame only on
+/// its next output repaint, and nothing else causes one while the keyboard is
+/// idle.
+const SETTLE_REPAINTS: u32 = 2;
+const SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// A one-shot series of repaints, see [`SETTLE_REPAINTS`]. Starting it again
+/// replaces a running series.
+#[derive(Default)]
+struct Settle {
+    source: Rc<Cell<Option<glib::SourceId>>>,
+}
+
+impl Settle {
+    fn start(&mut self, mut repaint: impl FnMut() + 'static) {
+        self.cancel();
+        let slot = self.source.clone();
+        let mut left = SETTLE_REPAINTS;
+        let id = glib::timeout_add_local(SETTLE_INTERVAL, move || {
+            repaint();
+            left -= 1;
+            if left == 0 {
+                // The source ends with `Break`; it must not be removed again.
+                slot.take();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+        self.source.set(Some(id));
+    }
+
+    fn cancel(&mut self) {
+        if let Some(id) = self.source.take() {
+            id.remove();
+        }
+    }
+
+    #[cfg(test)]
+    fn running(&self) -> bool {
+        let id = self.source.take();
+        let running = id.is_some();
+        self.source.set(id);
+        running
+    }
+}
 
 fn debug_flag(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty())
@@ -146,6 +203,7 @@ pub struct App {
     theme: Theme,
     start: Instant,
     dirty: bool,
+    settle: Settle,
     timer: Option<glib::SourceId>,
     anim: Option<glib::SourceId>,
     prewarm: Option<glib::SourceId>,
@@ -348,7 +406,23 @@ impl App {
         dlog!("surface created, height {h}");
     }
 
+    /// Repaint a few times after a configure, see [`SETTLE_REPAINTS`]. A
+    /// repaint goes through `request_redraw`, so it waits for a pending frame
+    /// callback instead of starting a second frame chain.
+    fn start_settle(&mut self) {
+        let me = self.me.clone();
+        self.settle.start(move || {
+            if let Some(app) = me.upgrade()
+                && let Ok(mut app) = app.try_borrow_mut()
+            {
+                app.request_redraw();
+                app.flush();
+            }
+        });
+    }
+
     fn destroy_surface(&mut self) {
+        self.settle.cancel();
         if let Some(s) = self.surface.take() {
             for b in s.buffers {
                 b.wl.destroy();
@@ -438,12 +512,16 @@ impl App {
                     }
                 };
                 let file = std::fs::File::from(fd);
-                if file.set_len(size as u64).is_err() {
+                if let Err(e) = file.set_len(size as u64) {
+                    eprintln!("glissando: buffer size: {e}");
                     return;
                 }
                 let map = match unsafe { memmap2::MmapMut::map_mut(&file) } {
                     Ok(m) => m,
-                    Err(_) => return,
+                    Err(e) => {
+                        eprintln!("glissando: mmap: {e}");
+                        return;
+                    }
                 };
                 let pool = self.shm.create_pool(file.as_fd(), size as i32, &self.qh, ());
                 let busy = Arc::new(AtomicBool::new(false));
@@ -1170,6 +1248,7 @@ pub fn run(opts: Options, config: Config, kb: Keyboard) -> Result<Rc<RefCell<App
         theme,
         start: Instant::now(),
         dirty: true,
+        settle: Settle::default(),
         timer: None,
         anim: None,
         prewarm: None,
@@ -1456,12 +1535,14 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
                 dlog!("configure {width}x{height}");
                 app.update_height();
                 app.dirty = true;
+                app.start_settle();
                 if let Some(s) = &mut app.surface {
                     s.frame_pending = false;
                 }
                 app.request_redraw();
             }
             zwlr_layer_surface_v1::Event::Closed => {
+                app.settle.cancel();
                 app.surface = None;
                 app.user_hidden = true;
             }
@@ -1759,8 +1840,71 @@ fn owned_fd_from_raw(fd: i32) -> OwnedFd {
 
 #[cfg(test)]
 mod tests {
-    use super::debug_flag;
+    use super::{SETTLE_INTERVAL, SETTLE_REPAINTS, Settle, debug_flag};
+    use std::cell::Cell;
     use std::ffi::OsStr;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    /// Run `f`, then dispatch the default main context for `time`. The
+    /// keyboard's timers use the default context, which one thread at a time
+    /// may own, so the tests take turns.
+    fn with_loop(time: Duration, f: impl FnOnce() -> Settle) -> Settle {
+        static LOOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = LOOP.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = glib::MainContext::default();
+        let _owner = ctx.acquire().unwrap();
+        let settle = f();
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        settle
+    }
+
+    fn counting(count: &Rc<Cell<u32>>) -> impl FnMut() + 'static {
+        let count = count.clone();
+        move || count.set(count.get() + 1)
+    }
+
+    #[test]
+    fn settle_repaints_a_fixed_number_of_times_then_stops() {
+        let count = Rc::new(Cell::new(0));
+        let settle = with_loop(SETTLE_INTERVAL * (SETTLE_REPAINTS + 2), || {
+            let mut s = Settle::default();
+            s.start(counting(&count));
+            assert!(s.running());
+            s
+        });
+        assert_eq!(count.get(), SETTLE_REPAINTS);
+        assert!(!settle.running());
+    }
+
+    #[test]
+    fn hiding_cancels_the_settle_repaints() {
+        let count = Rc::new(Cell::new(0));
+        let settle = with_loop(SETTLE_INTERVAL * (SETTLE_REPAINTS + 2), || {
+            let mut s = Settle::default();
+            s.start(counting(&count));
+            s.cancel();
+            s
+        });
+        assert_eq!(count.get(), 0);
+        assert!(!settle.running());
+    }
+
+    #[test]
+    fn a_new_configure_restarts_the_settle_repaints() {
+        let count = Rc::new(Cell::new(0));
+        with_loop(SETTLE_INTERVAL * (SETTLE_REPAINTS + 2), || {
+            let mut s = Settle::default();
+            s.start(counting(&count));
+            s.start(counting(&count));
+            s
+        });
+        assert_eq!(count.get(), SETTLE_REPAINTS);
+    }
 
     #[test]
     fn empty_debug_variable_is_off() {

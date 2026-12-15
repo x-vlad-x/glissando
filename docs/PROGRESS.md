@@ -33,6 +33,9 @@ reports `SKIP` in CI.
   Firefox, Chromium, Electron, terminal, voice, lock screen, rotation (#7, #8)
 * Performance: start, touch latency, memory and CPU (#22)
 * Updates from the signed APT repository (#21)
+* Apps shrink above the keyboard after it is hidden and shown again: FuriOS
+  Telephony stuck under it in 20 of 35 shows with 1.0.0-rc.4, in 0 of 50
+  with the fix (2026-12-15, see [DEVICE.md](DEVICE.md))
 
 ## In the repository, not yet proven on a device
 
