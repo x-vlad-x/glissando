@@ -1,12 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.0.0-rc.5 – fifth release candidate
+
+The keyboard no longer covers the text field in Telephony, reported from an
+FLX1s+.
 
 - Apps shrink above the keyboard every time it opens. After the keyboard
   was hidden and shown again, GTK 4 apps such as Telephony sometimes kept
   their full height, so the text field stayed under the keyboard until
   something else redrew the screen. On the FLX1s this happened in 20 of 35
-  shows, and in none of 50 with the fix
+  shows, and in none of 50 with the fix. Thanks to schematic for the report
+  from an FLX1s+
 - The keyboard no longer redraws continuously after running for 49.7 days.
   Its millisecond clock wraps then, and a glide trail could keep the
   keyboard animating, using battery, until the clock wrapped again
