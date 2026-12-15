@@ -10,7 +10,7 @@ use crate::theme::Theme;
 use crate::vk::{Keymap, MOD_ALT, MOD_CTRL, VkKey};
 use glissando_config::{Config, ThemeMode};
 use glissando_lang::engine::{FieldInfo, Key, Op, Purpose};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
@@ -43,6 +43,70 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 /// answers within about 20 ms on the FLX1s; a finger needs longer to reach
 /// the text and move the cursor.
 const REPLY_WINDOW: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Repaints after each configure of the keyboard surface: `SETTLE_REPAINTS`
+/// of them, `SETTLE_INTERVAL` apart.
+///
+/// Observed on the FLX1s (phoc 0.58, GTK 4.24, FuriOS Telephony): after the
+/// keyboard was hidden and shown again, the app stayed full height under it
+/// in 20 of 35 shows, although phoc had sent it the smaller size. Anything
+/// that repainted the screen, such as a `grim` capture, made the app shrink
+/// at once. One extra capture 150 ms after showing gave 0 stuck shows in 10,
+/// and these repaints 0 in 50.
+///
+/// Presumed cause, not proven: phoc presents the app's resized frame only on
+/// its next output repaint, and nothing else causes one while the keyboard is
+/// idle.
+const SETTLE_REPAINTS: u32 = 2;
+const SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+/// Ticks after which a series gives up on repaints that could not run.
+const SETTLE_TRIES: u32 = 4 * SETTLE_REPAINTS;
+
+/// A one-shot series of repaints, see [`SETTLE_REPAINTS`]. Starting it again
+/// replaces a running series.
+#[derive(Default)]
+struct Settle {
+    source: Rc<Cell<Option<glib::SourceId>>>,
+}
+
+impl Settle {
+    /// `repaint` returns whether it repainted. One that could not is tried
+    /// again on the next tick, up to `SETTLE_TRIES` ticks in all.
+    fn start(&mut self, mut repaint: impl FnMut() -> bool + 'static) {
+        self.cancel();
+        let slot = self.source.clone();
+        let mut left = SETTLE_REPAINTS;
+        let mut tries = SETTLE_TRIES;
+        let id = glib::timeout_add_local(SETTLE_INTERVAL, move || {
+            if repaint() {
+                left -= 1;
+            }
+            tries -= 1;
+            if left == 0 || tries == 0 {
+                // The source ends with `Break`; it must not be removed again.
+                slot.take();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+        self.source.set(Some(id));
+    }
+
+    fn cancel(&mut self) {
+        if let Some(id) = self.source.take() {
+            id.remove();
+        }
+    }
+
+    #[cfg(test)]
+    fn running(&self) -> bool {
+        let id = self.source.take();
+        let running = id.is_some();
+        self.source.set(id);
+        running
+    }
+}
 
 fn debug_flag(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty())
@@ -100,7 +164,9 @@ struct SurfaceState {
     /// Fractional scale in 1/120 units, 0 when unknown.
     scale120: u32,
     int_scale: i32,
-    frame_pending: bool,
+    /// The frame callback of the last commit. Only its `done` starts the
+    /// next frame, so there is never more than one chain of frames.
+    frame_cb: Option<wl_callback::WlCallback>,
     buffers: Vec<Buffer>,
 }
 
@@ -146,6 +212,7 @@ pub struct App {
     theme: Theme,
     start: Instant,
     dirty: bool,
+    settle: Settle,
     timer: Option<glib::SourceId>,
     anim: Option<glib::SourceId>,
     prewarm: Option<glib::SourceId>,
@@ -164,6 +231,9 @@ pub struct App {
     save_timer: Option<glib::SourceId>,
     pub quit: bool,
     frames: u64,
+    /// Buffer size at which cairo last failed, so the error is logged once
+    /// rather than on every frame.
+    cairo_failed: Option<(i32, i32)>,
     voice: Option<(std::process::Child, std::process::ChildStdin)>,
 }
 
@@ -342,13 +412,31 @@ impl App {
             height: h,
             scale120: 0,
             int_scale: self.outputs.iter().map(|o| o.1).max().unwrap_or(1),
-            frame_pending: false,
+            frame_cb: None,
             buffers: Vec::new(),
         });
         dlog!("surface created, height {h}");
     }
 
+    /// Repaint a few times after a configure, see [`SETTLE_REPAINTS`]. A
+    /// repaint goes through `request_redraw`, so it waits for a pending frame
+    /// callback instead of starting a second frame chain.
+    fn start_settle(&mut self) {
+        let me = self.me.clone();
+        self.settle.start(move || {
+            let Some(app) = me.upgrade() else { return true };
+            let Ok(mut app) = app.try_borrow_mut() else {
+                dlog!("settle repaint deferred: keyboard busy");
+                return false;
+            };
+            app.request_redraw();
+            app.flush();
+            true
+        });
+    }
+
     fn destroy_surface(&mut self) {
+        self.settle.cancel();
         if let Some(s) = self.surface.take() {
             for b in s.buffers {
                 b.wl.destroy();
@@ -393,7 +481,7 @@ impl App {
 
     pub fn request_redraw(&mut self) {
         self.dirty = true;
-        let can = self.surface.as_ref().map(|s| s.configured && !s.frame_pending).unwrap_or(false);
+        let can = self.surface.as_ref().map(|s| s.configured && s.frame_cb.is_none()).unwrap_or(false);
         if can {
             self.draw();
         }
@@ -438,12 +526,16 @@ impl App {
                     }
                 };
                 let file = std::fs::File::from(fd);
-                if file.set_len(size as u64).is_err() {
+                if let Err(e) = file.set_len(size as u64) {
+                    eprintln!("glissando: buffer size: {e}");
                     return;
                 }
                 let map = match unsafe { memmap2::MmapMut::map_mut(&file) } {
                     Ok(m) => m,
-                    Err(_) => return,
+                    Err(e) => {
+                        eprintln!("glissando: mmap: {e}");
+                        return;
+                    }
                 };
                 let pool = self.shm.create_pool(file.as_fd(), size as i32, &self.qh, ());
                 let busy = Arc::new(AtomicBool::new(false));
@@ -467,15 +559,27 @@ impl App {
                     stride,
                 )
             };
-            if let Ok(surf) = surf {
-                let t0 = Instant::now();
-                self.renderer.render(&surf, scale, &view, &self.theme);
-                surf.finish();
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                self.frames += 1;
-                if debug() && (self.frames <= 3 || ms > 12.0) {
-                    eprintln!("glissando: frame {} {bw}x{bh} scale {scale:.2}: {ms:.1} ms", self.frames);
+            let surf = match surf {
+                Ok(surf) => {
+                    self.cairo_failed = None;
+                    surf
                 }
+                Err(e) => {
+                    // Committing the buffer would show an empty keyboard.
+                    if self.cairo_failed != Some((bw, bh)) {
+                        eprintln!("glissando: cairo surface {bw}x{bh}: {e}");
+                        self.cairo_failed = Some((bw, bh));
+                    }
+                    return;
+                }
+            };
+            let t0 = Instant::now();
+            self.renderer.render(&surf, scale, &view, &self.theme);
+            surf.finish();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.frames += 1;
+            if debug() && (self.frames <= 3 || ms > 12.0) {
+                eprintln!("glissando: frame {} {bw}x{bh} scale {scale:.2}: {ms:.1} ms", self.frames);
             }
         }
         buf.busy.store(true, Ordering::Release);
@@ -492,8 +596,7 @@ impl App {
         }
         s.surface.attach(Some(&buf.wl), 0, 0);
         s.surface.damage_buffer(0, 0, bw, bh);
-        s.surface.frame(&self.qh, ());
-        s.frame_pending = true;
+        s.frame_cb = Some(s.surface.frame(&self.qh, ()));
         s.surface.commit();
         self.dirty = false;
         if self.kb.animating(now) {
@@ -531,9 +634,11 @@ impl App {
         self.dirty || self.kb.animating(self.now()) || self.kb.next_deadline().is_some()
     }
 
-    fn frame_done(&mut self) {
-        if let Some(s) = &mut self.surface {
-            s.frame_pending = false;
+    fn frame_done(&mut self, cb: &wl_callback::WlCallback) {
+        match &mut self.surface {
+            Some(s) if s.frame_cb.as_ref() == Some(cb) => s.frame_cb = None,
+            // A callback replaced on configure, or one of a closed surface.
+            _ => return,
         }
         if self.dirty {
             self.draw();
@@ -1170,6 +1275,7 @@ pub fn run(opts: Options, config: Config, kb: Keyboard) -> Result<Rc<RefCell<App
         theme,
         start: Instant::now(),
         dirty: true,
+        settle: Settle::default(),
         timer: None,
         anim: None,
         prewarm: None,
@@ -1185,6 +1291,7 @@ pub fn run(opts: Options, config: Config, kb: Keyboard) -> Result<Rc<RefCell<App
         save_timer: None,
         quit: false,
         frames: 0,
+        cairo_failed: None,
         voice: None,
     }));
     app.borrow_mut().me = Rc::downgrade(&app);
@@ -1352,14 +1459,14 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for App {
 impl Dispatch<wl_callback::WlCallback, ()> for App {
     fn event(
         app: &mut Self,
-        _: &wl_callback::WlCallback,
+        cb: &wl_callback::WlCallback,
         e: wl_callback::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = e {
-            app.frame_done();
+            app.frame_done(cb);
         }
     }
 }
@@ -1456,14 +1563,25 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
                 dlog!("configure {width}x{height}");
                 app.update_height();
                 app.dirty = true;
+                app.start_settle();
+                // Draw the new size now rather than after the pending frame.
+                // That frame's callback is then ignored, so it cannot start
+                // a second chain of frames.
                 if let Some(s) = &mut app.surface {
-                    s.frame_pending = false;
+                    s.frame_cb = None;
                 }
                 app.request_redraw();
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                app.surface = None;
+                // Hidden as if by the user, so Phosh sees `Visible` false.
+                // `forced_visible` is cleared too: keeping it would create a
+                // new surface at once, possibly on the output that just went
+                // away. A keyboard started with `--show --no-dbus` therefore
+                // comes back only when a text field is activated.
+                app.destroy_surface();
                 app.user_hidden = true;
+                app.forced_visible = false;
+                app.update_visibility();
             }
             _ => {}
         }
@@ -1759,8 +1877,110 @@ fn owned_fd_from_raw(fd: i32) -> OwnedFd {
 
 #[cfg(test)]
 mod tests {
-    use super::debug_flag;
+    use super::{SETTLE_INTERVAL, SETTLE_REPAINTS, SETTLE_TRIES, Settle, debug_flag};
+    use std::cell::Cell;
     use std::ffi::OsStr;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    /// Run `f`, then dispatch the default main context for `time`. The
+    /// keyboard's timers use the default context, which one thread at a time
+    /// may own, so the tests take turns.
+    fn with_loop(time: Duration, f: impl FnOnce() -> Settle) -> Settle {
+        static LOOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = LOOP.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = glib::MainContext::default();
+        let _owner = ctx.acquire().unwrap();
+        let settle = f();
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        settle
+    }
+
+    fn counting(count: &Rc<Cell<u32>>) -> impl FnMut() -> bool + 'static {
+        let count = count.clone();
+        move || {
+            count.set(count.get() + 1);
+            true
+        }
+    }
+
+    #[test]
+    fn a_busy_repaint_is_tried_again() {
+        let count = Rc::new(Cell::new(0));
+        let mut busy = 1;
+        let settle = with_loop(SETTLE_INTERVAL * (SETTLE_REPAINTS + 3), || {
+            let mut s = Settle::default();
+            let mut repaint = counting(&count);
+            s.start(move || {
+                if busy > 0 {
+                    busy -= 1;
+                    return false;
+                }
+                repaint()
+            });
+            s
+        });
+        assert_eq!(count.get(), SETTLE_REPAINTS);
+        assert!(!settle.running());
+    }
+
+    #[test]
+    fn a_keyboard_that_stays_busy_gives_up() {
+        let tries = Rc::new(Cell::new(0));
+        let t = tries.clone();
+        let settle = with_loop(SETTLE_INTERVAL * (SETTLE_TRIES + 2), || {
+            let mut s = Settle::default();
+            s.start(move || {
+                t.set(t.get() + 1);
+                false
+            });
+            s
+        });
+        assert_eq!(tries.get(), SETTLE_TRIES);
+        assert!(!settle.running());
+    }
+
+    #[test]
+    fn settle_repaints_a_fixed_number_of_times_then_stops() {
+        let count = Rc::new(Cell::new(0));
+        let settle = with_loop(SETTLE_INTERVAL * (SETTLE_REPAINTS + 2), || {
+            let mut s = Settle::default();
+            s.start(counting(&count));
+            assert!(s.running());
+            s
+        });
+        assert_eq!(count.get(), SETTLE_REPAINTS);
+        assert!(!settle.running());
+    }
+
+    #[test]
+    fn hiding_cancels_the_settle_repaints() {
+        let count = Rc::new(Cell::new(0));
+        let settle = with_loop(SETTLE_INTERVAL * (SETTLE_REPAINTS + 2), || {
+            let mut s = Settle::default();
+            s.start(counting(&count));
+            s.cancel();
+            s
+        });
+        assert_eq!(count.get(), 0);
+        assert!(!settle.running());
+    }
+
+    #[test]
+    fn a_new_configure_restarts_the_settle_repaints() {
+        let count = Rc::new(Cell::new(0));
+        with_loop(SETTLE_INTERVAL * (SETTLE_REPAINTS + 2), || {
+            let mut s = Settle::default();
+            s.start(counting(&count));
+            s.start(counting(&count));
+            s
+        });
+        assert_eq!(count.get(), SETTLE_REPAINTS);
+    }
 
     #[test]
     fn empty_debug_variable_is_off() {

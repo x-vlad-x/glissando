@@ -128,6 +128,12 @@ class Session:
         del self.env["GLISSANDO_AUTOSHOW"]
         self.env.update({"GSETTINGS_SCHEMA_DIR": schemas, "GSETTINGS_BACKEND": "keyfile", "GIO_USE_VFS": "local"})
 
+    def swaymsg(self, *cmd):
+        sock = [f for f in os.listdir(self.env["XDG_RUNTIME_DIR"]) if f.startswith("sway-ipc.")][0]
+        env = dict(self.env, SWAYSOCK=os.path.join(self.env["XDG_RUNTIME_DIR"], sock))
+        subprocess.run([os.path.join(os.path.dirname(SWAY), "swaymsg"), *cmd], env=env, check=True, timeout=5,
+                       stdout=subprocess.DEVNULL)
+
     def gsettings(self, schema, key, value):
         subprocess.run(["gsettings", "set", schema, key, value], env=self.env, check=True, timeout=5)
 
@@ -260,6 +266,16 @@ def keyboard_appears_on_focus(s):
     names = [k["key"] for k in s.geometry()]
     assert "q" in names and "{space}" in names, names
     s.screenshot("appears")
+
+
+@test
+def output_removed_while_shown(s):
+    # Sway closes the layer surface when its output goes away. The keyboard
+    # must release the surface and its touches as when it hides itself.
+    s.swaymsg("output", "*", "disable")
+    s.wait(lambda: "surface destroyed" in s.log("kb"), "surface released")
+    time.sleep(0.3)
+    assert dict(s.procs)["kb"].poll() is None, "keyboard exited:\n" + s.log("kb")[-2000:]
 
 
 @test
@@ -426,6 +442,12 @@ def run_home_bar_toggle(args):
             proxy.call_sync("SetVisible", GLib.Variant("(b)", (not cached(),)), Gio.DBusCallFlags.NONE, -1, None)
             s.wait(lambda: cached() == want, f"Visible {want} in the proxy")
             s.wait(lambda: shown(s) == want, f"keyboard shown={want}")
+        # A surface the compositor closes counts as hidden for Phosh too.
+        proxy.call_sync("SetVisible", GLib.Variant("(b)", (True,)), Gio.DBusCallFlags.NONE, -1, None)
+        s.wait(lambda: cached() is True and shown(s), "shown again")
+        s.swaymsg("output", "*", "disable")
+        s.wait(lambda: not shown(s), "surface released after the output went away")
+        s.wait(lambda: cached() is False, "Visible false after the output went away")
     finally:
         os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
         s.close()

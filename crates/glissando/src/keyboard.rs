@@ -20,6 +20,9 @@ use glissando_swipe::{KeyMap, Pt, ShapeDecoder, clean_trace};
 /// (row pitch / key pitch), used to normalise touch coordinates.
 const ROW_ASPECT: f32 = 1.35;
 
+/// How long the glide trail stays visible after the finger lifts, in ms.
+const TRAIL_FADE_MS: u32 = 300;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavKey {
     Left,
@@ -152,7 +155,8 @@ pub struct Keyboard {
     strip_pressed: Option<usize>,
     strip_message: Option<(String, bool)>,
     trail: Vec<(f32, f32, u32)>,
-    trail_until: u32,
+    /// When the glide trail started to fade; `None` once it has faded.
+    trail_fade_from: Option<u32>,
     actions: Vec<Action>,
     im_active: bool,
     field: FieldInfo,
@@ -211,7 +215,7 @@ impl Keyboard {
             strip_pressed: None,
             strip_message: None,
             trail: Vec::new(),
-            trail_until: 0,
+            trail_fade_from: None,
             actions: Vec::new(),
             im_active: false,
             field: FieldInfo::default(),
@@ -1065,6 +1069,7 @@ impl Keyboard {
 
     pub fn timer(&mut self, now: u32) {
         self.now = now;
+        self.end_trail_fade(now);
         let ev = self.touch.timer(now);
         self.handle_events(ev);
         if let Some(p) = &mut self.panel {
@@ -1084,7 +1089,20 @@ impl Keyboard {
 
     /// True while something on screen still moves (trail fade-out, scrolling).
     pub fn animating(&self, now: u32) -> bool {
-        now < self.trail_until || self.panel.as_ref().map(|p| p.animating()).unwrap_or(false)
+        self.trail_fading(now) || self.panel.as_ref().map(|p| p.animating()).unwrap_or(false)
+    }
+
+    /// The clock counts milliseconds in a `u32` and wraps after 49.7 days,
+    /// so this compares the time since the fade started, not two instants.
+    fn trail_fading(&self, now: u32) -> bool {
+        self.trail_fade_from.is_some_and(|t| now.wrapping_sub(t) < TRAIL_FADE_MS)
+    }
+
+    /// Forgets a finished fade, so it cannot count again once the clock wraps.
+    fn end_trail_fade(&mut self, now: u32) {
+        if !self.trail_fading(now) {
+            self.trail_fade_from = None;
+        }
     }
 
     fn panel_hit(&mut self, hit: PanelHit) {
@@ -1343,7 +1361,7 @@ impl Keyboard {
                 TouchEvent::SwipeMove { .. } => self.sync_trail(),
                 TouchEvent::SwipeEnd => {
                     self.sync_trail();
-                    self.trail_until = self.now + 300;
+                    self.trail_fade_from = Some(self.now);
                     self.decode_swipe();
                 }
             }
@@ -1421,6 +1439,7 @@ impl Keyboard {
 
     pub fn view(&mut self, now: u32) -> View {
         self.now = now;
+        self.end_trail_fade(now);
         let keys = if self.panel.is_some() {
             Vec::new()
         } else {
@@ -1441,7 +1460,7 @@ impl Keyboard {
         };
         let items = self.strip_items();
         let dividers = items.iter().all(|(_, i, _)| matches!(i, StripItem::Text { .. }));
-        let trail = if now < self.trail_until || self.touch.swiping() { self.trail.clone() } else { Vec::new() };
+        let trail = if self.trail_fading(now) || self.touch.swiping() { self.trail.clone() } else { Vec::new() };
         let side_area = if self.side.len() == 2 {
             let i1 = Icon::OneHanded;
             Some((self.side[0], i1, self.side[1], Icon::Keyboard))
@@ -1490,9 +1509,12 @@ impl Keyboard {
 
     pub fn bench_trail(&mut self, now: u32) {
         let y = self.metrics.strip_height + self.metrics.row_height * 1.5;
-        self.trail =
-            (0..40).map(|i| (10.0 + i as f32 * 8.0, y + (i as f32 * 0.3).sin() * 30.0, now - 200 + i * 5)).collect();
-        self.trail_until = now + 300;
+        self.trail = (0..40)
+            .map(|i| {
+                (10.0 + i as f32 * 8.0, y + (i as f32 * 0.3).sin() * 30.0, now.wrapping_sub(200).wrapping_add(i * 5))
+            })
+            .collect();
+        self.trail_fade_from = Some(now);
     }
 
     pub fn toggle_shift_for_bench(&mut self) {
@@ -1771,6 +1793,20 @@ mod tests {
         kb.strip_tap(StripTap::VoiceCancel);
         kb.voice_event("text ");
         assert_eq!(kb.strip_message, None);
+    }
+
+    #[test]
+    fn trail_fade_ends_when_the_clock_wraps() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.trail_fade_from = Some(u32::MAX - 100);
+        assert!(kb.animating(u32::MAX - 50));
+        assert!(kb.animating(150), "wrapped, 251 ms after the glide");
+        assert!(!kb.animating(250));
+
+        // A finished fade is forgotten, so the next wrap does not start it again.
+        kb.view(250);
+        assert_eq!(kb.trail_fade_from, None);
+        assert!(!kb.animating(u32::MAX - 50));
     }
 
     #[test]

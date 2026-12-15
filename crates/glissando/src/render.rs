@@ -387,7 +387,8 @@ impl Renderer {
         let w = view.metrics.trail_width as f64;
         cr.set_line_cap(cairo::LineCap::Round);
         for seg in pts.windows(2) {
-            let age = view.now.saturating_sub(seg[1].2) as f32;
+            // The millisecond clock wraps after 49.7 days.
+            let age = view.now.wrapping_sub(seg[1].2) as f32;
             let life = 1.0 - (age / TRAIL_MS).clamp(0.0, 1.0);
             if life <= 0.0 {
                 continue;

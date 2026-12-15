@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Apps shrink above the keyboard every time it opens. After the keyboard
+  was hidden and shown again, GTK 4 apps such as Telephony sometimes kept
+  their full height, so the text field stayed under the keyboard until
+  something else redrew the screen. On the FLX1s this happened in 20 of 35
+  shows, and in none of 50 with the fix
+- The keyboard no longer redraws continuously after running for 49.7 days.
+  Its millisecond clock wraps then, and a glide trail could keep the
+  keyboard animating, using battery, until the clock wrapped again
+- When the screen the keyboard is shown on goes away, a key held at that
+  moment is released, so it cannot keep repeating, and Phosh is told the
+  keyboard is hidden, so the home bar's long press shows it again
+- If the keyboard cannot draw a frame, it keeps the last one on screen and
+  logs why, instead of disappearing without a message
+
 ## 1.0.0-rc.4 – fourth release candidate
 
 Voice typing with quiet microphones, reported from an FLX1.
