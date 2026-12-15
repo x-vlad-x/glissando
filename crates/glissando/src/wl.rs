@@ -224,6 +224,9 @@ pub struct App {
     save_timer: Option<glib::SourceId>,
     pub quit: bool,
     frames: u64,
+    /// Buffer size at which cairo last failed, so the error is logged once
+    /// rather than on every frame.
+    cairo_failed: Option<(i32, i32)>,
     voice: Option<(std::process::Child, std::process::ChildStdin)>,
 }
 
@@ -548,10 +551,16 @@ impl App {
                 )
             };
             let surf = match surf {
-                Ok(surf) => surf,
+                Ok(surf) => {
+                    self.cairo_failed = None;
+                    surf
+                }
                 Err(e) => {
                     // Committing the buffer would show an empty keyboard.
-                    eprintln!("glissando: cairo surface {bw}x{bh}: {e}");
+                    if self.cairo_failed != Some((bw, bh)) {
+                        eprintln!("glissando: cairo surface {bw}x{bh}: {e}");
+                        self.cairo_failed = Some((bw, bh));
+                    }
                     return;
                 }
             };
@@ -1273,6 +1282,7 @@ pub fn run(opts: Options, config: Config, kb: Keyboard) -> Result<Rc<RefCell<App
         save_timer: None,
         quit: false,
         frames: 0,
+        cairo_failed: None,
         voice: None,
     }));
     app.borrow_mut().me = Rc::downgrade(&app);
