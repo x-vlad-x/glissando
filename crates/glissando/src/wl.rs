@@ -467,15 +467,21 @@ impl App {
                     stride,
                 )
             };
-            if let Ok(surf) = surf {
-                let t0 = Instant::now();
-                self.renderer.render(&surf, scale, &view, &self.theme);
-                surf.finish();
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                self.frames += 1;
-                if debug() && (self.frames <= 3 || ms > 12.0) {
-                    eprintln!("glissando: frame {} {bw}x{bh} scale {scale:.2}: {ms:.1} ms", self.frames);
+            let surf = match surf {
+                Ok(surf) => surf,
+                Err(e) => {
+                    // Committing the buffer would show an empty keyboard.
+                    eprintln!("glissando: cairo surface {bw}x{bh}: {e}");
+                    return;
                 }
+            };
+            let t0 = Instant::now();
+            self.renderer.render(&surf, scale, &view, &self.theme);
+            surf.finish();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.frames += 1;
+            if debug() && (self.frames <= 3 || ms > 12.0) {
+                eprintln!("glissando: frame {} {bw}x{bh} scale {scale:.2}: {ms:.1} ms", self.frames);
             }
         }
         buf.busy.store(true, Ordering::Release);

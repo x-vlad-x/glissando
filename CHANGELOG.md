@@ -7,6 +7,8 @@
   keyboard animating, using battery, until the clock wrapped again
 - When the screen the keyboard is shown on goes away, a key held at that
   moment is released, so it cannot keep repeating
+- If the keyboard cannot draw a frame, it keeps the last one on screen and
+  logs why, instead of disappearing without a message
 
 ## 1.0.0-rc.4 – fourth release candidate
 
