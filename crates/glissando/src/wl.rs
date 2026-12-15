@@ -157,7 +157,9 @@ struct SurfaceState {
     /// Fractional scale in 1/120 units, 0 when unknown.
     scale120: u32,
     int_scale: i32,
-    frame_pending: bool,
+    /// The frame callback of the last commit. Only its `done` starts the
+    /// next frame, so there is never more than one chain of frames.
+    frame_cb: Option<wl_callback::WlCallback>,
     buffers: Vec<Buffer>,
 }
 
@@ -400,7 +402,7 @@ impl App {
             height: h,
             scale120: 0,
             int_scale: self.outputs.iter().map(|o| o.1).max().unwrap_or(1),
-            frame_pending: false,
+            frame_cb: None,
             buffers: Vec::new(),
         });
         dlog!("surface created, height {h}");
@@ -467,7 +469,7 @@ impl App {
 
     pub fn request_redraw(&mut self) {
         self.dirty = true;
-        let can = self.surface.as_ref().map(|s| s.configured && !s.frame_pending).unwrap_or(false);
+        let can = self.surface.as_ref().map(|s| s.configured && s.frame_cb.is_none()).unwrap_or(false);
         if can {
             self.draw();
         }
@@ -545,15 +547,21 @@ impl App {
                     stride,
                 )
             };
-            if let Ok(surf) = surf {
-                let t0 = Instant::now();
-                self.renderer.render(&surf, scale, &view, &self.theme);
-                surf.finish();
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                self.frames += 1;
-                if debug() && (self.frames <= 3 || ms > 12.0) {
-                    eprintln!("glissando: frame {} {bw}x{bh} scale {scale:.2}: {ms:.1} ms", self.frames);
+            let surf = match surf {
+                Ok(surf) => surf,
+                Err(e) => {
+                    // Committing the buffer would show an empty keyboard.
+                    eprintln!("glissando: cairo surface {bw}x{bh}: {e}");
+                    return;
                 }
+            };
+            let t0 = Instant::now();
+            self.renderer.render(&surf, scale, &view, &self.theme);
+            surf.finish();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.frames += 1;
+            if debug() && (self.frames <= 3 || ms > 12.0) {
+                eprintln!("glissando: frame {} {bw}x{bh} scale {scale:.2}: {ms:.1} ms", self.frames);
             }
         }
         buf.busy.store(true, Ordering::Release);
@@ -570,8 +578,7 @@ impl App {
         }
         s.surface.attach(Some(&buf.wl), 0, 0);
         s.surface.damage_buffer(0, 0, bw, bh);
-        s.surface.frame(&self.qh, ());
-        s.frame_pending = true;
+        s.frame_cb = Some(s.surface.frame(&self.qh, ()));
         s.surface.commit();
         self.dirty = false;
         if self.kb.animating(now) {
@@ -609,9 +616,11 @@ impl App {
         self.dirty || self.kb.animating(self.now()) || self.kb.next_deadline().is_some()
     }
 
-    fn frame_done(&mut self) {
-        if let Some(s) = &mut self.surface {
-            s.frame_pending = false;
+    fn frame_done(&mut self, cb: &wl_callback::WlCallback) {
+        match &mut self.surface {
+            Some(s) if s.frame_cb.as_ref() == Some(cb) => s.frame_cb = None,
+            // A callback replaced on configure, or one of a closed surface.
+            _ => return,
         }
         if self.dirty {
             self.draw();
@@ -1431,14 +1440,14 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for App {
 impl Dispatch<wl_callback::WlCallback, ()> for App {
     fn event(
         app: &mut Self,
-        _: &wl_callback::WlCallback,
+        cb: &wl_callback::WlCallback,
         e: wl_callback::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = e {
-            app.frame_done();
+            app.frame_done(cb);
         }
     }
 }
@@ -1536,14 +1545,16 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
                 app.update_height();
                 app.dirty = true;
                 app.start_settle();
+                // Draw the new size now rather than after the pending frame.
+                // That frame's callback is then ignored, so it cannot start
+                // a second chain of frames.
                 if let Some(s) = &mut app.surface {
-                    s.frame_pending = false;
+                    s.frame_cb = None;
                 }
                 app.request_redraw();
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                app.settle.cancel();
-                app.surface = None;
+                app.destroy_surface();
                 app.user_hidden = true;
             }
             _ => {}
