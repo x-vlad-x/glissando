@@ -59,6 +59,8 @@ const REPLY_WINDOW: std::time::Duration = std::time::Duration::from_millis(150);
 /// idle.
 const SETTLE_REPAINTS: u32 = 2;
 const SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+/// Ticks after which a series gives up on repaints that could not run.
+const SETTLE_TRIES: u32 = 4 * SETTLE_REPAINTS;
 
 /// A one-shot series of repaints, see [`SETTLE_REPAINTS`]. Starting it again
 /// replaces a running series.
@@ -68,14 +70,19 @@ struct Settle {
 }
 
 impl Settle {
-    fn start(&mut self, mut repaint: impl FnMut() + 'static) {
+    /// `repaint` returns whether it repainted. One that could not is tried
+    /// again on the next tick, up to `SETTLE_TRIES` ticks in all.
+    fn start(&mut self, mut repaint: impl FnMut() -> bool + 'static) {
         self.cancel();
         let slot = self.source.clone();
         let mut left = SETTLE_REPAINTS;
+        let mut tries = SETTLE_TRIES;
         let id = glib::timeout_add_local(SETTLE_INTERVAL, move || {
-            repaint();
-            left -= 1;
-            if left == 0 {
+            if repaint() {
+                left -= 1;
+            }
+            tries -= 1;
+            if left == 0 || tries == 0 {
                 // The source ends with `Break`; it must not be removed again.
                 slot.take();
                 glib::ControlFlow::Break
@@ -417,12 +424,14 @@ impl App {
     fn start_settle(&mut self) {
         let me = self.me.clone();
         self.settle.start(move || {
-            if let Some(app) = me.upgrade()
-                && let Ok(mut app) = app.try_borrow_mut()
-            {
-                app.request_redraw();
-                app.flush();
-            }
+            let Some(app) = me.upgrade() else { return true };
+            let Ok(mut app) = app.try_borrow_mut() else {
+                dlog!("settle repaint deferred: keyboard busy");
+                return false;
+            };
+            app.request_redraw();
+            app.flush();
+            true
         });
     }
 
@@ -1861,7 +1870,7 @@ fn owned_fd_from_raw(fd: i32) -> OwnedFd {
 
 #[cfg(test)]
 mod tests {
-    use super::{SETTLE_INTERVAL, SETTLE_REPAINTS, Settle, debug_flag};
+    use super::{SETTLE_INTERVAL, SETTLE_REPAINTS, SETTLE_TRIES, Settle, debug_flag};
     use std::cell::Cell;
     use std::ffi::OsStr;
     use std::rc::Rc;
@@ -1884,9 +1893,48 @@ mod tests {
         settle
     }
 
-    fn counting(count: &Rc<Cell<u32>>) -> impl FnMut() + 'static {
+    fn counting(count: &Rc<Cell<u32>>) -> impl FnMut() -> bool + 'static {
         let count = count.clone();
-        move || count.set(count.get() + 1)
+        move || {
+            count.set(count.get() + 1);
+            true
+        }
+    }
+
+    #[test]
+    fn a_busy_repaint_is_tried_again() {
+        let count = Rc::new(Cell::new(0));
+        let mut busy = 1;
+        let settle = with_loop(SETTLE_INTERVAL * (SETTLE_REPAINTS + 3), || {
+            let mut s = Settle::default();
+            let mut repaint = counting(&count);
+            s.start(move || {
+                if busy > 0 {
+                    busy -= 1;
+                    return false;
+                }
+                repaint()
+            });
+            s
+        });
+        assert_eq!(count.get(), SETTLE_REPAINTS);
+        assert!(!settle.running());
+    }
+
+    #[test]
+    fn a_keyboard_that_stays_busy_gives_up() {
+        let tries = Rc::new(Cell::new(0));
+        let t = tries.clone();
+        let settle = with_loop(SETTLE_INTERVAL * (SETTLE_TRIES + 2), || {
+            let mut s = Settle::default();
+            s.start(move || {
+                t.set(t.get() + 1);
+                false
+            });
+            s
+        });
+        assert_eq!(tries.get(), SETTLE_TRIES);
+        assert!(!settle.running());
     }
 
     #[test]
