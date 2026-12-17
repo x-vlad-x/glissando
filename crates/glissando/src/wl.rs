@@ -130,9 +130,12 @@ struct Buffer {
 
 struct ImState {
     active: bool,
-    /// An `activate` event arrived since the last `done`: a new field, even
-    /// when the previous one was active until now.
+    /// An `activate` event arrived since the last `done`. `starts_field`
+    /// tells whether it starts a new field.
     activated: bool,
+    /// That `activate` came while the field was active, with no `deactivate`
+    /// in between.
+    reactivated: bool,
     surrounding: Option<(String, u32, u32)>,
     hint: ContentHint,
     purpose: Option<ContentPurpose>,
@@ -140,7 +143,82 @@ struct ImState {
 
 impl Default for ImState {
     fn default() -> Self {
-        ImState { active: false, activated: false, surrounding: None, hint: ContentHint::empty(), purpose: None }
+        ImState {
+            active: false,
+            activated: false,
+            reactivated: false,
+            surrounding: None,
+            hint: ContentHint::empty(),
+            purpose: None,
+        }
+    }
+}
+
+impl ImState {
+    fn activate(&mut self) {
+        // A second `activate` in one batch does not undo a `deactivate` before
+        // the first.
+        let reactivated = self.active && (!self.activated || self.reactivated);
+        // Activation resets the double-buffered text input state.
+        *self = ImState { active: true, activated: true, reactivated, ..Default::default() };
+    }
+
+    /// Take the state a `done` applies. Content type persists until the next
+    /// `activate`.
+    fn apply(&mut self) -> ImState {
+        let p = std::mem::take(self);
+        *self = ImState { active: p.active, hint: p.hint, purpose: p.purpose, ..Default::default() };
+        p
+    }
+
+    /// Does this state start a new field after `current`? `answers_key` when
+    /// it arrived right after a key that stays in its field.
+    ///
+    /// Not every `activate` does: phoc turns text-input-v3's
+    /// `show_input_panel` into one that repeats the field's last state, and
+    /// Telegram (Qt 6) asks for that after every Backspace or arrow key.
+    /// Taking it for a new field would release a held Backspace after its
+    /// first deletion and leave the symbols layer. GTK sends the same after a
+    /// touch that moved the cursor, which must start afresh. The two look
+    /// alike, so only one that comes right after a key is let through.
+    fn starts_field(&self, current: &ImState, answers_key: bool) -> bool {
+        let repeats = self.reactivated
+            && current.active
+            && self.hint == current.hint
+            && self.purpose == current.purpose
+            && self.surrounding == current.surrounding;
+        self.active && (self.activated || !current.active) && !(answers_key && repeats)
+    }
+}
+
+/// When we last sent keys to the client, to tell its answer to a key from a
+/// new field.
+#[derive(Default)]
+struct KeysSent {
+    /// A key that edits or moves within its field.
+    in_field: Option<std::time::Instant>,
+    /// Any other key, such as Enter or Tab: it may move the focus.
+    other: Option<std::time::Instant>,
+}
+
+impl KeysSent {
+    /// `key` is `None` for a character sent with modifiers.
+    fn sent(&mut self, key: Option<VkKey>, mods: u32, now: std::time::Instant) {
+        use VkKey::*;
+        let in_field =
+            mods & MOD_ALT == 0 && matches!(key, Some(BackSpace | Delete | Left | Right | Up | Down | Home | End));
+        if in_field {
+            self.in_field = Some(now);
+        } else {
+            self.other = Some(now);
+        }
+    }
+
+    /// Would an event at `now` answer a key that stays in its field? Every
+    /// repeat of a held key counts as a key of its own.
+    fn answered_in_field(&self, now: std::time::Instant) -> bool {
+        let recent = |t: Option<std::time::Instant>| t.is_some_and(|t| now.duration_since(t) < REPLY_WINDOW);
+        recent(self.in_field) && !recent(self.other)
     }
 }
 
@@ -196,6 +274,7 @@ pub struct App {
     /// When we last sent text, a deletion or a key to the client. A report
     /// that follows soon after answers it.
     last_edit_sent: Option<std::time::Instant>,
+    keys_sent: KeysSent,
     vk: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
     keymap: Keymap,
     keymap_sent: u64,
@@ -682,18 +761,17 @@ impl App {
         let reply = self.last_edit_sent.map(|t| t.elapsed() < REPLY_WINDOW).unwrap_or(false);
         dlog!("im done -> serial {}{}", self.im_serial, if reply { "" } else { " (unprompted)" });
         let was_active = self.im_current.active;
-        let p = std::mem::take(&mut self.im_pending);
-        let activated = p.active && (p.activated || !was_active);
+        let p = self.im_pending.apply();
+        let answers_key = self.keys_sent.answered_in_field(std::time::Instant::now());
+        let activated = p.starts_field(&self.im_current, answers_key);
+        let shown_again = p.activated && p.active && !activated;
         let content_changed = p.hint != self.im_current.hint || p.purpose != self.im_current.purpose;
         self.im_current.active = p.active;
         self.im_current.hint = p.hint;
         self.im_current.purpose = p.purpose;
-        // Surrounding text and content type persist until the next activate.
-        self.im_pending.active = p.active;
-        self.im_pending.hint = p.hint;
-        self.im_pending.purpose = p.purpose;
         if activated {
             dlog!("activate");
+            self.keys_sent = KeysSent::default();
             self.user_hidden = false;
             self.last_preedit.clear();
             // A field that sends no surrounding text must not inherit the
@@ -719,6 +797,15 @@ impl App {
             self.im_current.surrounding = Some((text, cursor, anchor));
         } else if p.active && !reply {
             self.kb.client_changed();
+        }
+        if shown_again {
+            dlog!("shown again");
+            // Should this be GTK's after all, the cursor is not where the text
+            // says, and neither this text nor a repetition of it may tell the
+            // next Backspace what to delete. Only an answer to a later edit
+            // may.
+            self.kb.client_changed();
+            self.last_edit_sent = None;
         }
         if p.active && !activated {
             self.resend_dropped_preedit();
@@ -763,17 +850,23 @@ impl App {
     fn send_vk_key(&mut self, key: VkKey, mods: u32) {
         let code = self.keymap.code(key);
         self.send_vk_code(code, mods);
+        self.keys_sent.sent(Some(key), mods, std::time::Instant::now());
     }
 
     fn send_chord(&mut self, key: ChordKey, mods: Mods) {
         let mask = if mods.ctrl { MOD_CTRL } else { 0 } | if mods.alt { MOD_ALT } else { 0 };
-        let code = match key {
-            ChordKey::Char(c) => self.keymap.char_code(c).0,
-            ChordKey::Nav(k) => self.keymap.code(k.into()),
-            ChordKey::Backspace => self.keymap.code(VkKey::BackSpace),
-            ChordKey::Enter => self.keymap.code(VkKey::Return),
+        let key = match key {
+            ChordKey::Char(c) => {
+                let code = self.keymap.char_code(c).0;
+                self.send_vk_code(code, mask);
+                self.keys_sent.sent(None, mask, std::time::Instant::now());
+                return;
+            }
+            ChordKey::Nav(k) => k.into(),
+            ChordKey::Backspace => VkKey::BackSpace,
+            ChordKey::Enter => VkKey::Return,
         };
-        self.send_vk_code(code, mask);
+        self.send_vk_key(key, mask);
     }
 
     fn send_vk_code(&mut self, code: u32, mods: u32) {
@@ -1260,6 +1353,7 @@ pub fn run(opts: Options, config: Config, kb: Keyboard) -> Result<Rc<RefCell<App
         im_commit_serial: 0,
         im_commits_at_serial: 0,
         last_edit_sent: None,
+        keys_sent: KeysSent::default(),
         vk,
         keymap: Keymap::default(),
         keymap_sent: 0,
@@ -1732,10 +1826,7 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for App {
     ) {
         use zwp_input_method_v2::Event;
         match e {
-            Event::Activate => {
-                // Activation resets the double-buffered text input state.
-                app.im_pending = ImState { active: true, activated: true, ..Default::default() };
-            }
+            Event::Activate => app.im_pending.activate(),
             Event::Deactivate => app.im_pending.active = false,
             Event::SurroundingText { text, cursor, anchor } => {
                 app.im_pending.surrounding = Some((text, cursor, anchor))
@@ -1877,6 +1968,7 @@ fn owned_fd_from_raw(fd: i32) -> OwnedFd {
 
 #[cfg(test)]
 mod tests {
+    use super::{ContentHint, ContentPurpose, ImState, KeysSent, MOD_ALT, MOD_CTRL, REPLY_WINDOW, VkKey};
     use super::{SETTLE_INTERVAL, SETTLE_REPAINTS, SETTLE_TRIES, Settle, debug_flag};
     use std::cell::Cell;
     use std::ffi::OsStr;
@@ -1905,6 +1997,94 @@ mod tests {
         move || {
             count.set(count.get() + 1);
             true
+        }
+    }
+
+    #[test]
+    fn a_request_to_show_the_keyboard_is_not_a_new_field() {
+        let field = |text: &str| ImState {
+            active: true,
+            surrounding: Some((text.into(), text.len() as u32, text.len() as u32)),
+            purpose: Some(ContentPurpose::Normal),
+            ..Default::default()
+        };
+        let again = |text: &str| ImState { activated: true, reactivated: true, ..field(text) };
+        let current = field("we go");
+        assert!(!again("we go").starts_field(&current, true));
+        // Not after a key: GTK does this when a touch moved the cursor.
+        assert!(again("we go").starts_field(&current, false));
+
+        // The focus moved: the old field was deactivated first.
+        assert!(ImState { reactivated: false, ..again("we go") }.starts_field(&current, true));
+        assert!(again("we go").starts_field(&ImState { active: false, ..field("we go") }, true));
+        // Another text, cursor or kind of field.
+        assert!(again("").starts_field(&current, true));
+        assert!(ImState { surrounding: Some(("we go".into(), 0, 0)), ..again("we go") }.starts_field(&current, true));
+        assert!(ImState { hint: ContentHint::HiddenText, ..again("we go") }.starts_field(&current, true));
+        assert!(ImState { purpose: Some(ContentPurpose::Url), ..again("we go") }.starts_field(&current, true));
+        // Neither an ordinary report nor a deactivation starts a field.
+        assert!(!field("we go").starts_field(&current, false));
+        assert!(!ImState { active: false, ..again("we go") }.starts_field(&current, false));
+    }
+
+    /// Apply the events up to a `done`. Does it start a field?
+    fn done(pending: &mut ImState, current: &mut ImState, answers_key: bool, events: &[&str]) -> bool {
+        for e in events {
+            match *e {
+                "activate" => pending.activate(),
+                "deactivate" => pending.active = false,
+                text => pending.surrounding = Some((text.into(), text.len() as u32, text.len() as u32)),
+            }
+        }
+        let p = pending.apply();
+        let starts = p.starts_field(current, answers_key);
+        *current = p;
+        starts
+    }
+
+    #[test]
+    fn an_activate_after_a_deactivate_is_a_new_field() {
+        let (mut p, mut c) = (ImState::default(), ImState::default());
+        assert!(done(&mut p, &mut c, true, &["activate", "we go"]));
+        assert!(!done(&mut p, &mut c, true, &["we g"]));
+        assert!(!done(&mut p, &mut c, true, &["activate", "we g"]));
+        assert!(!done(&mut p, &mut c, true, &["activate", "activate", "we g"]));
+        assert!(done(&mut p, &mut c, false, &["activate", "we g"]));
+        // Both in one batch, also when the new field asks for the keyboard.
+        assert!(done(&mut p, &mut c, true, &["deactivate", "activate", "we g"]));
+        assert!(done(&mut p, &mut c, true, &["deactivate", "activate", "activate", "we g"]));
+        assert!(!done(&mut p, &mut c, true, &["deactivate"]));
+        assert!(done(&mut p, &mut c, true, &["activate", "we g"]));
+    }
+
+    #[test]
+    fn only_a_key_that_stays_in_its_field_is_answered_there() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut keys = KeysSent::default();
+        assert!(!keys.answered_in_field(start));
+        keys.sent(Some(VkKey::BackSpace), 0, start);
+        assert!(keys.answered_in_field(at(20)));
+        assert!(!keys.answered_in_field(start + REPLY_WINDOW));
+
+        // Enter while Backspace is held and goes on repeating.
+        keys.sent(Some(VkKey::Return), 0, at(210));
+        keys.sent(Some(VkKey::BackSpace), 0, at(250));
+        assert!(!keys.answered_in_field(at(260)));
+        keys.sent(Some(VkKey::BackSpace), 0, at(350));
+        assert!(keys.answered_in_field(at(370)));
+
+        for (key, mods, stays) in [
+            (Some(VkKey::Left), 0, true),
+            (Some(VkKey::BackSpace), MOD_CTRL, true),
+            (Some(VkKey::Tab), 0, false),
+            (Some(VkKey::Return), MOD_CTRL, false),
+            (Some(VkKey::Left), MOD_ALT, false),
+            (None, MOD_CTRL, false),
+        ] {
+            let mut keys = KeysSent::default();
+            keys.sent(key, mods, start);
+            assert_eq!(keys.answered_in_field(at(20)), stays, "{mods}");
         }
     }
 

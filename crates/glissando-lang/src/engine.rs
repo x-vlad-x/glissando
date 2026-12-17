@@ -1030,8 +1030,17 @@ impl Engine {
         if self.context_ok() {
             let chars = chars_for_words_back(&self.before, n);
             self.delete_before(chars, &mut ops);
-        } else if self.context_known && self.field.purpose != Purpose::Terminal {
-            // The client knows where its cursor is and what is selected.
+        } else if self.field.purpose != Purpose::Terminal && !self.private() {
+            // The client knows where its cursor is and what is selected, also
+            // when its text never reaches us: an empty QTextEdit leaves it out
+            // of its first commit, and wlroots then drops it for good.
+            // Typing without a client counts as a terminal. Hidden text has no
+            // word boundaries: one Ctrl+BackSpace could clear a password.
+            if !self.context_known {
+                // No report will correct our copy of what was typed.
+                let chars = chars_for_words_back(&self.before, n);
+                self.note_delete(chars);
+            }
             for _ in 0..n {
                 ops.push(Op::Key(Key::BackspaceWord));
             }
@@ -1046,8 +1055,9 @@ impl Engine {
     /// Preview for the backspace glide: the text that would be deleted, if
     /// it is known.
     pub fn delete_preview(&self, n: u32) -> Option<String> {
-        if !self.context_ok() && self.composing.is_empty() {
-            return None;
+        if !self.context_ok() {
+            // Only the composing word is certain.
+            return (n == 1 && !self.composing.is_empty()).then(|| self.composing.clone());
         }
         let mut s = self.before.clone();
         s.push_str(&self.composing);
@@ -1783,6 +1793,48 @@ mod tests {
             e.delete_words(2),
             vec![Op::Key(Key::BackspaceWord), Op::Key(Key::BackspaceWord), Op::Preedit(String::new())]
         );
+    }
+
+    #[test]
+    fn words_are_deleted_in_a_field_that_never_reports_its_text() {
+        let mut e = engine();
+        e.set_field(FieldInfo::default());
+        assert!(!e.context_known());
+        assert_eq!(
+            e.delete_words(2),
+            vec![Op::Key(Key::BackspaceWord), Op::Key(Key::BackspaceWord), Op::Preedit(String::new())]
+        );
+        // What Ctrl+BackSpace does in a terminal depends on the program, and
+        // in a password field it can delete everything.
+        for field in [
+            FieldInfo { purpose: Purpose::Terminal, ..FieldInfo::default() },
+            FieldInfo { purpose: Purpose::Password, ..FieldInfo::default() },
+            FieldInfo { purpose: Purpose::Pin, ..FieldInfo::default() },
+            FieldInfo { sensitive: true, ..FieldInfo::default() },
+        ] {
+            e.set_field(field);
+            assert_eq!(e.delete_words(2), vec![Op::Key(Key::Backspace), Op::Key(Key::Backspace)]);
+            // The same when the text is known, but may be out of date.
+            e.set_surrounding("one two", "", false, false);
+            assert_eq!(e.delete_words(2), vec![Op::Key(Key::Backspace), Op::Key(Key::Backspace)]);
+        }
+    }
+
+    #[test]
+    fn our_copy_follows_word_deletions_in_a_field_without_text() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        e.set_field(FieldInfo::default());
+        type_str(&mut e, &mut d, "one two three ");
+        d.apply(&e.delete_words(1));
+        assert_eq!(e.before(), d.text);
+        type_str(&mut e, &mut d, "x");
+        assert_eq!(e.delete_preview(1).as_deref(), Some("x"));
+        assert_eq!(e.delete_preview(2), None, "the text before the word is a guess");
+        d.apply(&e.delete_words(3));
+        assert_eq!(d.shown(), "");
+        assert!(e.before().is_empty());
+        assert!(e.autocap());
     }
 
     #[test]

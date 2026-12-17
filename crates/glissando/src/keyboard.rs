@@ -1308,8 +1308,9 @@ impl Keyboard {
                         } else {
                             self.engine.backspace()
                         };
+                        // Only the press vibrates: a tick every 50 ms blurs
+                        // into one long buzz.
                         self.push_ops(ops);
-                        self.actions.push(Action::Haptic(Haptic::Tick));
                     }
                 }
                 TouchEvent::CursorStart | TouchEvent::TrackpadStart => {
@@ -1724,6 +1725,22 @@ mod tests {
         kb.set_shift(Shift::Once);
         kb.surrounding("Hello wor", "ld", false, true);
         assert_eq!(kb.shift, Shift::Once);
+    }
+
+    #[test]
+    fn a_held_backspace_repeats_and_vibrates_once() {
+        let mut kb = test_keyboard(&["en"]);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        for t in (400..=2400).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 2410);
+
+        let actions = kb.take_actions();
+        assert!(actions.iter().filter(|a| matches!(a, Action::Ops(_))).count() > 25);
+        let haptics: Vec<_> = actions.iter().filter(|a| matches!(a, Action::Haptic(_))).collect();
+        assert!(matches!(haptics[..], [Action::Haptic(Haptic::Key)]), "{} vibrations", haptics.len());
     }
 
     pub fn test_keyboard(layouts: &[&str]) -> Keyboard {

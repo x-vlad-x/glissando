@@ -1,6 +1,6 @@
 //! Test helpers for end-to-end runs in a nested/headless compositor.
 //!
-//! * `textclient [--purpose P] [--hint H] [--state FILE] [--toolkit qt] [--app-id ID] [--text T]` – a
+//! * `textclient [--purpose P] [--hint H] [--state FILE] [--toolkit qt] [--app-id ID] [--text T] [--late-text]` – a
 //!   window with a text-input-v3 field that behaves like a well-behaved
 //!   toolkit: it applies preedit/commit/delete events, reports surrounding
 //!   text and also accepts virtual keyboard keys. A click commits the
@@ -11,7 +11,9 @@
 //!   Ctrl/Alt are written into the text as `<C-c>`, `<A-Left>`. With
 //!   `--text` the field starts with that text selected the way GTK selects a
 //!   focused search field: the selection is not reported and is deleted when
-//!   the preedit starts. Its text state is written to FILE as JSON after
+//!   the preedit starts. With `--late-text` the first commit carries no
+//!   surrounding text, as from an empty `QTextEdit`: wlroots then never
+//!   forwards the text of this field. Its text state is written to FILE as JSON after
 //!   every change.
 //! * `pointer <script>` – drives a virtual pointer. Script commands (`;`
 //!   separated): `tap X Y`, `down X Y`, `move X Y`, `up`, `swipe MS X1 Y1 X2 Y2 ...`,
@@ -47,6 +49,8 @@ struct Client {
     hint: zwp_text_input_v3::ContentHint,
     /// Report the text change cause (GTK does, Qt does not).
     send_cause: bool,
+    /// `--late-text`: leave the surrounding text out of the next commit.
+    omit_text: std::cell::Cell<bool>,
     /// The whole text is selected without telling the input method.
     hidden_selection: bool,
     state_file: Option<String>,
@@ -213,7 +217,9 @@ impl Client {
         let start = self.text[..self.cursor].char_indices().rev().nth(200).map(|(i, _)| i).unwrap_or(0);
         let window = &self.text[start..];
         let c = (self.cursor - start) as i32;
-        ti.set_surrounding_text(window.to_string(), c, c);
+        if !self.omit_text.replace(false) {
+            ti.set_surrounding_text(window.to_string(), c, c);
+        }
         ti.set_content_type(self.hint, self.purpose);
         ti.commit();
     }
@@ -565,6 +571,7 @@ fn textclient(args: &[String]) {
     let mut flutter = None;
     let mut app_id = "glissando-textclient".to_string();
     let mut text = String::new();
+    let mut late_text = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -611,6 +618,7 @@ fn textclient(args: &[String]) {
                 i += 1;
                 text = args[i].clone();
             }
+            "--late-text" => late_text = true,
             _ => {}
         }
         i += 1;
@@ -641,6 +649,7 @@ fn textclient(args: &[String]) {
         purpose,
         hint,
         send_cause,
+        omit_text: std::cell::Cell::new(late_text),
         state_file,
         keymap: HashMap::new(),
         mods: 0,
@@ -843,7 +852,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: glissando-testkit textclient [--purpose P] [--hint H] [--state FILE] [--toolkit qt] [--app-id ID] | pointer SCRIPT"
+                "usage: glissando-testkit textclient [--purpose P] [--hint H] [--state FILE] [--toolkit qt] [--app-id ID] [--text T] [--late-text] | pointer SCRIPT"
             );
             std::process::exit(2);
         }

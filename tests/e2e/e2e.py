@@ -37,7 +37,8 @@ A11Y = "org.gnome.desktop.a11y.applications"
 
 class Session:
     def __init__(self, args, purpose=None, hint=None, config=None, kb_args=(), toolkit=None, app_id=None,
-                 text=None, dbus=False, session_manager=False, expect_keyboard=True, desktop_settings=False):
+                 text=None, late_text=False, dbus=False, session_manager=False, expect_keyboard=True,
+                 desktop_settings=False):
         self.args = args
         self.tmp = tempfile.mkdtemp(prefix="glissando-e2e-")
         self.env = dict(os.environ)
@@ -110,6 +111,8 @@ class Session:
             tc += ["--app-id", app_id]
         if text:
             tc += ["--text", text]
+        if late_text:
+            tc += ["--late-text"]
         self.spawn("tc", tc)
         if not expect_keyboard:
             return
@@ -299,6 +302,17 @@ def backspace_and_symbols(s):
     s.screenshot("symbols")
 
 
+@test
+def holding_backspace_repeats(s):
+    s.type("we go to the sea ")
+    s.wait(lambda: s.state()["text"] == "We go to the sea " and s.state()["preedit"] == "", "typed")
+    before = len(s.state()["text"])
+    bx, by = s.key_pos("{backspace}")
+    # 400 ms until the first repeat, then one deletion every 50 ms.
+    s.pointer(f"down {bx} {by}; sleep 1200; up")
+    s.wait(lambda: before - len(s.state()["text"] + s.state()["preedit"]) >= 6, "held backspace repeated")
+
+
 def click_moves_cursor_to_start(s):
     s.type("good hel")
     s.wait(lambda: s.state()["text"] == "Good " and s.state()["preedit"] == "hel", "word being composed")
@@ -307,6 +321,21 @@ def click_moves_cursor_to_start(s):
     s.type("x ")
     # Before the fix "hel" continued at the new position ("helx ...").
     s.wait(lambda: s.state()["text"] == "X Good hel", "new word at the new position")
+
+
+@test
+def backspace_glide_deletes_words_in_a_field_without_text(s):
+    s.type("so it is ")
+    s.wait(lambda: s.state()["text"].lower() == "so it is ", "typed")
+    x, y = s.key_pos("{backspace}")
+    s.pointer(f"swipe 400 {x} {y} {x - 60} {y} {x - 130} {y}")
+    # The glide counts four words. The test client writes each key pressed
+    # with Ctrl into its text; a plain BackSpace would shorten it.
+    s.wait(lambda: s.state()["text"].lower() == "so it is " + "<c-backspace>" * 4, "four words deleted with Ctrl")
+    time.sleep(0.3)
+    assert s.state()["text"].count("<C-BackSpace>") == 4, s.state()["text"]
+backspace_glide_deletes_words_in_a_field_without_text.toolkit = "qt"
+backspace_glide_deletes_words_in_a_field_without_text.late_text = True
 
 
 @test
@@ -730,6 +759,7 @@ def main():
             else:
                 s = Session(args, config=getattr(t, "config", None), toolkit=getattr(t, "toolkit", None),
                             purpose=getattr(t, "purpose", None), text=getattr(t, "text", None),
+                            late_text=getattr(t, "late_text", False),
                             desktop_settings=getattr(t, "desktop_settings", False))
                 try:
                     t(s)
