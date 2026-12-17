@@ -51,6 +51,11 @@
   never tell the keyboard their text. Pasting `foo` after `hello ` and pressing
   Space gave `hello fo. `. A letter typed after pasting into such a field while
   it was empty is no longer a capital
+- Pasted words are no longer learned. The word typed after a paste was stored
+  together with the pasted one as a word pair, and a pasted word changed with
+  Backspace was stored as a new word. Pairs now start only with a word that was
+  typed, glided or dictated since the keyboard started, which also covers text
+  pasted from an app's own menu
 
 ## 1.0.0-rc.5 – fifth release candidate
 

@@ -1134,7 +1134,7 @@ impl Keyboard {
                 self.switch_layer("letters");
             }
             PanelHit::Paste(text) => {
-                let ops = self.engine.insert_raw(&text);
+                let ops = self.engine.paste(&text);
                 self.push_ops(ops);
                 self.update_autoshift();
             }
@@ -2584,6 +2584,23 @@ mod client_edit_tests {
             assert_eq!(c.text().0, "Hello foo ", "reports: {reports}");
             c.tap(&mut kb, "{space}");
             assert_eq!(c.text().0, "Hello foo. ", "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn a_paste_from_the_panel_is_not_learned() {
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            kb.open_panel(PanelKind::Clipboard);
+            c.hit(&mut kb, PanelHit::Paste("swordfish".into()));
+            kb.close_panel();
+            c.type_str(&mut kb, " hello there ");
+            assert_eq!(c.text().0, "swordfish hello there ", "reports: {reports}");
+            let user = &kb.engine.langs[0].user;
+            assert!(!user.words.contains_key("swordfish"), "reports: {reports}");
+            let pairs: Vec<_> = user.bigrams.keys().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            assert_eq!(pairs, [("hello", "there")], "reports: {reports}");
         }
     }
 
