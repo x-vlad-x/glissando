@@ -28,7 +28,8 @@ glissando is private by construction:
   during transcription. The microphone is not offered in sensitive fields.
 * **Sensitive fields** (content purpose password/PIN, hints
   `sensitive_data`/`hidden_text`): no composing text, no suggestions, no
-  auto-correction, no learning, no glide typing, no microphone.
+  auto-correction, no learning, no glide typing, no microphone, no preview of
+  deleted text.
 * **Personal data stays local and is erasable:**
 
   | Data | Location | Erase |

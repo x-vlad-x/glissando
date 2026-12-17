@@ -1301,12 +1301,14 @@ impl Keyboard {
                 TouchEvent::Repeat { count, .. } => {
                     // The first repeat event duplicates the press-activation.
                     if count > 1 {
-                        let ops = if count > 25 && count % 4 == 0 {
-                            self.engine.delete_words(1)
-                        } else if count > 25 {
-                            Vec::new()
-                        } else {
+                        // Private fields go on letter by letter, at the same
+                        // pace.
+                        let ops = if count <= 25 || self.field.private() {
                             self.engine.backspace()
+                        } else if count % 4 == 0 {
+                            self.engine.delete_words(1)
+                        } else {
+                            Vec::new()
                         };
                         // Only the press vibrates: a tick every 50 ms blurs
                         // into one long buzz.
@@ -1339,7 +1341,8 @@ impl Keyboard {
                                 let tail: Vec<char> = text.chars().rev().take(40).collect();
                                 tail.into_iter().rev().collect::<String>().trim().to_string()
                             }
-                            // The cursor position is not known: show the count.
+                            // Private, or the cursor position is not known:
+                            // show the count.
                             None => format!("× {words}"),
                         };
                         Some((format!("⌫ {shown}"), true))
@@ -1684,7 +1687,7 @@ mod tests {
 
     use super::*;
     use glissando_core::layout::SymbolSet;
-    use glissando_lang::engine::Settings;
+    use glissando_lang::engine::{Key, Settings};
     use glissando_lang::model::Language;
     use glissando_lang::user::UserModel;
 
@@ -1741,6 +1744,45 @@ mod tests {
         assert!(actions.iter().filter(|a| matches!(a, Action::Ops(_))).count() > 25);
         let haptics: Vec<_> = actions.iter().filter(|a| matches!(a, Action::Haptic(_))).collect();
         assert!(matches!(haptics[..], [Action::Haptic(Haptic::Key)]), "{} vibrations", haptics.len());
+    }
+
+    #[test]
+    fn a_held_backspace_keeps_its_pace_in_private_fields() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
+        kb.surrounding(&"secret ".repeat(20), "", false, true);
+        kb.take_actions();
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        let ticks: Vec<u32> = (400..=2900).step_by(50).collect();
+        // The press deletes a letter, and the first tick repeats the press.
+        let expected = ticks.len();
+        for t in ticks {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 2910);
+
+        let ops: Vec<Op> = kb
+            .take_actions()
+            .into_iter()
+            .filter_map(|a| if let Action::Ops(ops) = a { Some(ops) } else { None })
+            .flatten()
+            .collect();
+        assert!(ops.iter().all(|op| *op == Op::Key(Key::Backspace)), "{ops:?}");
+        assert_eq!(ops.len(), expected);
+    }
+
+    #[test]
+    fn the_delete_preview_shows_only_the_count_in_private_fields() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("correct horse", "", false, true);
+        kb.handle_events(vec![TouchEvent::DeletePreview { words: 1 }]);
+        assert_eq!(kb.strip_message, Some(("⌫ horse".to_string(), true)));
+
+        kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
+        kb.surrounding("correct horse", "", false, true);
+        kb.handle_events(vec![TouchEvent::DeletePreview { words: 1 }]);
+        assert_eq!(kb.strip_message, Some(("⌫ × 1".to_string(), true)));
     }
 
     pub fn test_keyboard(layouts: &[&str]) -> Keyboard {

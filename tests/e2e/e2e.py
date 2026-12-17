@@ -572,6 +572,12 @@ def run_password(args):
         s.type("helo ")
         s.wait(lambda: s.state()["text"] == "helo ", "password typed verbatim")
         assert s.state()["preedit"] == ""
+        # The client reports its text, but one step of a slide is one letter.
+        bx, by = s.key_pos("{backspace}")
+        s.pointer(f"swipe 300 {bx} {by} {bx-40} {by}")
+        s.wait(lambda: s.state()["text"] != "helo ", "glide delete")
+        time.sleep(0.3)
+        assert s.state()["text"] == "helo", s.state()["text"]
         assert_log_clean(s, "helo")
         user_dir = os.path.join(s.env["XDG_DATA_HOME"], "glissando", "user")
         time.sleep(0.3)

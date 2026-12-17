@@ -12,7 +12,13 @@
 - Holding Backspace goes on to whole words, and sliding left from it deletes
   the words it counts, in fields that never tell the keyboard their text, such
   as those in Telegram Desktop. Both deleted single letters there, and still do
-  in password and PIN fields, where a word could be the whole password
+  in password, PIN and other sensitive fields, where a word could be the whole
+  password
+- Sliding left from Backspace in a password, PIN or other sensitive field no
+  longer shows the text to be deleted in the suggestion strip, only the count.
+  The slide and a held Backspace delete single letters there, also when the app
+  tells the keyboard the text; they used to delete whole words then, possibly
+  the whole password. A held Backspace no longer slows down there
 - Space after sliding left from Backspace to delete words types a space. Right
   after `hello world `, deleting `world` and pressing Space gave `hello. `
 

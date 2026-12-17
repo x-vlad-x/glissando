@@ -993,7 +993,8 @@ impl Engine {
         self.auto_space = false;
     }
 
-    /// Delete `n` words before the cursor (backspace glide).
+    /// Delete `n` words before the cursor (backspace glide), or `n` letters
+    /// in private fields.
     pub fn delete_words(&mut self, n: u32) -> Vec<Op> {
         let ops = self.delete_words_ops(n);
         self.replace_shown(ops)
@@ -1029,15 +1030,22 @@ impl Engine {
     fn delete_words_known(&mut self, n: u32, mut ops: Vec<Op>) -> Vec<Op> {
         self.undo = None;
         self.auto_space = false;
-        if self.context_ok() {
+        if self.private() {
+            // Hidden text has no word boundaries to show, and one word can be
+            // the whole password: delete letters, also when the text is known.
+            for _ in 0..n {
+                // One at a time: the client may report after each key.
+                self.note_delete(1);
+                ops.push(Op::Key(Key::Backspace));
+            }
+        } else if self.context_ok() {
             let chars = chars_for_words_back(&self.before, n);
             self.delete_before(chars, &mut ops);
-        } else if self.field.purpose != Purpose::Terminal && !self.private() {
+        } else if self.field.purpose != Purpose::Terminal {
             // The client knows where its cursor is and what is selected, also
             // when its text never reaches us: an empty QTextEdit leaves it out
             // of its first commit, and wlroots then drops it for good.
-            // Typing without a client counts as a terminal. Hidden text has no
-            // word boundaries: one Ctrl+BackSpace could clear a password.
+            // Typing without a client counts as a terminal.
             if !self.context_known {
                 // No report will correct our copy of what was typed.
                 let chars = chars_for_words_back(&self.before, n);
@@ -1055,8 +1063,11 @@ impl Engine {
     }
 
     /// Preview for the backspace glide: the text that would be deleted, if
-    /// it is known.
+    /// it is known and may be shown.
     pub fn delete_preview(&self, n: u32) -> Option<String> {
+        if self.private() {
+            return None;
+        }
         if !self.context_ok() {
             // Only the composing word is certain.
             return (n == 1 && !self.composing.is_empty()).then(|| self.composing.clone());
@@ -1872,6 +1883,32 @@ mod tests {
             // The same when the text is known, but may be out of date.
             e.set_surrounding("one two", "", false, false);
             assert_eq!(e.delete_words(2), vec![Op::Key(Key::Backspace), Op::Key(Key::Backspace)]);
+        }
+    }
+
+    #[test]
+    fn private_fields_never_preview_or_delete_whole_words() {
+        for field in [
+            FieldInfo { purpose: Purpose::Password, ..FieldInfo::default() },
+            FieldInfo { purpose: Purpose::Pin, ..FieldInfo::default() },
+            FieldInfo { sensitive: true, ..FieldInfo::default() },
+        ] {
+            let mut e = engine();
+            e.set_field(field);
+            e.set_surrounding("correct horse", "", false, true);
+            assert_eq!(e.delete_preview(1), None, "{field:?}");
+            assert_eq!(e.delete_words(1), vec![Op::Key(Key::Backspace)], "{field:?}");
+            assert_eq!(e.before(), "correct hors", "our copy follows the key");
+            assert_eq!(e.delete_words(2), vec![Op::Key(Key::Backspace), Op::Key(Key::Backspace)], "{field:?}");
+            assert_eq!(e.before(), "correct ho");
+            // The client may report after each key: not an edit by the user.
+            for report in ["correct hors", "correct hor", "correct ho"] {
+                assert!(!e.set_surrounding(report, "", false, true), "{field:?}: {report}");
+                assert_eq!(e.before(), "correct ho");
+            }
+            // A selection is deleted by one key, whatever the count.
+            e.set_surrounding("correct ho", "", true, true);
+            assert_eq!(e.delete_words(3), vec![Op::Key(Key::Backspace)], "{field:?}");
         }
     }
 
