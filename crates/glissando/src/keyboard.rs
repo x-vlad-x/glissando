@@ -1822,6 +1822,28 @@ mod tests {
     }
 
     #[test]
+    fn a_held_backspace_stops_when_a_password_field_shows_its_text() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
+        kb.surrounding("correct horse", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        // Past the letters a hold deletes before it goes on to whole words.
+        for t in (400..=1900).step_by(50) {
+            kb.timer(t);
+        }
+        kb.activate(FieldInfo::default());
+        kb.surrounding("correct horse", "", false, true);
+        kb.take_actions();
+        for t in (1950..=2900).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 2910);
+
+        assert!(!kb.take_actions().iter().any(|a| matches!(a, Action::Ops(_))));
+    }
+
+    #[test]
     fn the_delete_preview_shows_only_the_count_in_private_fields() {
         let mut kb = test_keyboard(&["en"]);
         kb.surrounding("correct horse", "", false, true);
