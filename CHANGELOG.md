@@ -27,6 +27,9 @@
   was a password or PIN field. No app is known to do this
 - Holding Backspace or sliding left from it during an emoji search edits the
   search. Both used to delete text in the app's field behind it
+- The text shown while sliding left from Backspace disappears when the slide is
+  cut short, for example because the field turned into a password field. It
+  used to stay in the suggestion strip until the next key press
 
 ## 1.0.0-rc.5 – fifth release candidate
 

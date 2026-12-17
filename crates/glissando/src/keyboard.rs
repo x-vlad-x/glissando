@@ -154,6 +154,9 @@ pub struct Keyboard {
     targets: Vec<(u32, Target)>,
     strip_pressed: Option<usize>,
     strip_message: Option<(String, bool)>,
+    /// What a slide from Backspace would delete, shown in the strip instead
+    /// of `strip_message` until the slide ends.
+    delete_preview: Option<String>,
     trail: Vec<(f32, f32, u32)>,
     /// When the glide trail started to fade; `None` once it has faded.
     trail_fade_from: Option<u32>,
@@ -214,6 +217,7 @@ impl Keyboard {
             targets: Vec::new(),
             strip_pressed: None,
             strip_message: None,
+            delete_preview: None,
             trail: Vec::new(),
             trail_fade_from: None,
             actions: Vec::new(),
@@ -426,8 +430,11 @@ impl Keyboard {
         let defs: Vec<KeyDef> =
             layer.rows.iter().flat_map(|r| r.keys.iter()).filter(|k| k.style != KeyStyle::Invisible).cloned().collect();
         let kinds = defs.iter().map(key_kind).collect();
-        let ev = self.touch.set_layer(geom.clone(), kinds);
-        drop(ev);
+        let ended = self.touch.set_layer(geom.clone(), kinds);
+        if ended.contains(&TouchEvent::DeleteCancel) {
+            // The slide ends here, and no later event would clear its preview.
+            self.delete_preview = None;
+        }
         self.keys = defs.into_iter().map(|def| LiveKey { def }).collect();
         self.geom = geom;
         let unit = self.geom.unit.max(1.0);
@@ -1359,7 +1366,7 @@ impl Keyboard {
                 }
                 TouchEvent::CursorEnd => {}
                 TouchEvent::DeletePreview { words } => {
-                    self.strip_message = if words == 0 {
+                    self.delete_preview = if words == 0 {
                         None
                     } else {
                         let text = match &self.emoji_search {
@@ -1375,12 +1382,12 @@ impl Keyboard {
                             // show the count.
                             None => format!("× {words}"),
                         };
-                        Some((format!("⌫ {shown}"), true))
+                        Some(format!("⌫ {shown}"))
                     };
                     self.actions.push(Action::Haptic(Haptic::Tick));
                 }
                 TouchEvent::DeleteCommit { words } => {
-                    self.strip_message = None;
+                    self.delete_preview = None;
                     if let Some(q) = &mut self.emoji_search {
                         q.truncate(q.len() - last_words(q, words).len());
                         continue;
@@ -1389,7 +1396,7 @@ impl Keyboard {
                     self.push_ops(ops);
                     self.update_autoshift();
                 }
-                TouchEvent::DeleteCancel => self.strip_message = None,
+                TouchEvent::DeleteCancel => self.delete_preview = None,
                 TouchEvent::SwipeStart { .. } => {
                     self.preview = None;
                     self.pressed.clear();
@@ -1517,7 +1524,7 @@ impl Keyboard {
             strip: StripView {
                 items: items.into_iter().map(|(r, i, _)| (r, i)).collect(),
                 dividers,
-                message: self.strip_message.clone(),
+                message: self.delete_preview.clone().map(|p| (p, true)).or_else(|| self.strip_message.clone()),
             },
             strip_pressed: self.strip_pressed,
             trail,
@@ -1816,12 +1823,12 @@ mod tests {
         let mut kb = test_keyboard(&["en"]);
         kb.surrounding("correct horse", "", false, true);
         kb.handle_events(vec![TouchEvent::DeletePreview { words: 1 }]);
-        assert_eq!(kb.strip_message, Some(("⌫ horse".to_string(), true)));
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ horse"));
 
         kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
         kb.surrounding("correct horse", "", false, true);
         kb.handle_events(vec![TouchEvent::DeletePreview { words: 1 }]);
-        assert_eq!(kb.strip_message, Some(("⌫ × 1".to_string(), true)));
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ × 1"));
     }
 
     /// A keyboard searching for an emoji while the field behind has text.
@@ -1926,14 +1933,14 @@ mod tests {
         let (x, y) = center(&kb, "{backspace}");
         kb.touch_down(1, x, y, 0);
         kb.touch_motion(1, x - 20.0, y, 10);
-        assert_eq!(kb.strip_message, Some(("⌫ cat".to_string(), true)));
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ cat"));
         kb.touch_motion(1, x - 57.0, y, 20);
-        assert_eq!(kb.strip_message, Some(("⌫ big cat".to_string(), true)));
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ big cat"));
         kb.touch_up(1, x - 57.0, y, 30);
 
         assert_eq!(sent_to_the_app(&mut kb), vec![]);
         assert_eq!(kb.emoji_search.as_deref(), Some("red "));
-        assert_eq!(kb.strip_message, None);
+        assert_eq!(kb.delete_preview, None);
     }
 
     #[test]
@@ -1945,12 +1952,12 @@ mod tests {
         kb.touch_down(1, ex, ey, 0);
         kb.touch_down(2, x, y, 10);
         kb.touch_motion(2, x - 20.0, y, 20);
-        assert_eq!(kb.strip_message, Some(("⌫ horse".to_string(), true)));
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ horse"));
         kb.touch_up(1, ex, ey, 30);
         assert!(kb.panel.is_some(), "the emoji panel opens");
         kb.take_actions();
         kb.panel_hit(PanelHit::Search);
-        assert_eq!(kb.strip_message, None);
+        assert_eq!(kb.delete_preview, None);
         if let Some(q) = &mut kb.emoji_search {
             q.push_str("cat");
         }
@@ -1958,6 +1965,63 @@ mod tests {
 
         assert_eq!(sent_to_the_app(&mut kb), vec![]);
         assert_eq!(kb.emoji_search.as_deref(), Some("cat"));
+    }
+
+    #[test]
+    fn a_field_that_turns_private_during_a_slide_hides_the_delete_preview() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("correct horse", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_motion(1, x - 20.0, y, 10);
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ horse"));
+        kb.take_actions();
+
+        kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
+        assert_eq!(kb.delete_preview, None);
+
+        // The slide is over: nothing is deleted in the new field.
+        kb.touch_motion(1, x - 57.0, y, 20);
+        kb.touch_up(1, x - 57.0, y, 30);
+        assert_eq!(kb.delete_preview, None);
+        assert!(!kb.take_actions().iter().any(|a| matches!(a, Action::Ops(_))));
+    }
+
+    #[test]
+    fn a_layout_change_during_a_slide_hides_the_delete_preview() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("correct horse", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_motion(1, x - 20.0, y, 10);
+        kb.resize(720.0, true);
+        assert_eq!(kb.delete_preview, None);
+    }
+
+    #[test]
+    fn an_activation_keeps_other_strip_messages() {
+        let mut kb = test_keyboard(&["en"]);
+        let message = Some((crate::i18n::tr("voice-silent").to_string(), true));
+        // A held key is released, but it has no preview to clear.
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.strip_message = message.clone();
+        kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
+        assert_eq!(kb.strip_message, message);
+    }
+
+    #[test]
+    fn a_slide_cut_short_keeps_a_message_that_came_meanwhile() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("correct horse", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_motion(1, x - 20.0, y, 10);
+        kb.voice_event("error No microphone");
+        let message = Some(("No microphone".to_string(), true));
+        assert_eq!(kb.view(20).strip.message, Some(("⌫ horse".to_string(), true)));
+        kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
+        assert_eq!(kb.view(30).strip.message, message);
     }
 
     pub fn test_keyboard(layouts: &[&str]) -> Keyboard {
