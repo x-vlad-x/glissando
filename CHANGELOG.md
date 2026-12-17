@@ -44,6 +44,9 @@
   other fields this happened after sliding to the end of an earlier line, and
   Backspace there could delete too much. Arrow keys and Ctrl shortcuts, which a
   local layout can add, had the same fault
+- Backspace after replacing selected text with an emoji or by voice deletes one
+  letter. The keyboard still counted the replaced text, so it could delete what
+  came before it
 
 ## 1.0.0-rc.5 – fifth release candidate
 

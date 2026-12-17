@@ -791,6 +791,10 @@ impl Engine {
     }
 
     fn insert_raw_ops(&mut self, text: &str) -> Vec<Op> {
+        if self.selection && self.composing.is_empty() {
+            // The client replaces the selection with whatever we send.
+            self.trust_next = true;
+        }
         let mut ops = self.commit_composing();
         // commit_composing ends with a preedit reset; append after it.
         self.commit(text, &mut ops);
@@ -1939,6 +1943,19 @@ mod tests {
         }
         e.set_surrounding("one", "", false, true);
         assert!(e.backspace().contains(&Op::Key(Key::Backspace)));
+    }
+
+    #[test]
+    fn backspace_after_inserting_over_a_selection_deletes_one_letter() {
+        let mut e = engine();
+        let mut d = Doc { text: "Hello world".into(), ..Doc::default() };
+        e.set_surrounding("Hello world", "", false, true);
+        // "world" is selected and replaced with the same word.
+        e.set_surrounding("Hello world", "", true, true);
+        e.insert_raw("world");
+        e.set_surrounding("Hello world", "", false, true);
+        d.apply(&e.backspace());
+        assert_eq!(d.shown(), "Hello worl");
     }
 
     #[test]
