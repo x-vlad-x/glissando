@@ -9,6 +9,10 @@
   for the report (#60)
 - A held Backspace vibrates once, when it is pressed, instead of at every
   repeated deletion
+- Holding Backspace goes on to whole words, and sliding left from it deletes
+  the words it counts, in fields that never tell the keyboard their text, such
+  as those in Telegram Desktop. Both deleted single letters there, and still do
+  in password and PIN fields, where a word could be the whole password
 
 ## 1.0.0-rc.5 – fifth release candidate
 
