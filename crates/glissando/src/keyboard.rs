@@ -665,6 +665,7 @@ impl Keyboard {
         {
             let ops = self.engine.commit_composing();
             self.push_ops(ops);
+            self.engine.client_key();
             self.actions.push(Action::Chord(key, self.mods));
             self.set_mods(Mods::default());
             return;
@@ -728,6 +729,7 @@ impl Keyboard {
     fn nav(&mut self, k: NavKey) {
         let ops = self.engine.commit_composing();
         self.push_ops(ops);
+        self.engine.client_key();
         self.actions.push(Action::Nav(k));
     }
 
@@ -1374,6 +1376,7 @@ impl Keyboard {
                     self.preview = None;
                 }
                 TouchEvent::CursorMove { dx, dy } => {
+                    self.engine.client_key();
                     let (kx, n) = if dx < 0 { (NavKey::Left, -dx) } else { (NavKey::Right, dx) };
                     for _ in 0..n {
                         self.actions.push(Action::Nav(kx));
@@ -2281,7 +2284,7 @@ mod tests {
         assert!(!kb.input_loggable());
     }
 
-    fn tap(kb: &mut Keyboard, name: &str, t: u32) -> Vec<Action> {
+    pub fn tap(kb: &mut Keyboard, name: &str, t: u32) -> Vec<Action> {
         let (x, y) = center(kb, name);
         kb.touch_down(1, x, y, t);
         kb.touch_up(1, x, y, t + 40);
@@ -2351,5 +2354,227 @@ mod typing_tests {
             }
         }
         assert_eq!(last, "Hello");
+    }
+}
+
+/// Keys that change the client's text or cursor without the engine typing it.
+#[cfg(test)]
+mod client_edit_tests {
+    use super::tests::{tap, test_keyboard};
+    use super::*;
+    use glissando_lang::engine::Key;
+
+    /// A text field that follows the keyboard's actions.
+    struct Client {
+        before: String,
+        after: String,
+        preedit: String,
+        /// Tells the keyboard its text after every change.
+        reports: bool,
+    }
+
+    impl Client {
+        fn new(kb: &mut Keyboard, reports: bool) -> Client {
+            kb.activate(FieldInfo { multiline: true, ..FieldInfo::default() });
+            let mut c = Client { before: String::new(), after: String::new(), preedit: String::new(), reports };
+            c.follow(kb);
+            c
+        }
+
+        fn follow(&mut self, kb: &mut Keyboard) {
+            for a in kb.take_actions() {
+                match a {
+                    Action::Ops(ops) => ops.into_iter().for_each(|op| self.apply(op)),
+                    Action::Nav(NavKey::Left) => {
+                        if let Some(c) = self.before.pop() {
+                            self.after.insert(0, c);
+                        }
+                    }
+                    // To the end of the line above.
+                    Action::Nav(NavKey::Up) => {
+                        if let Some(i) = self.before.rfind('\n') {
+                            self.after.insert_str(0, &self.before.split_off(i));
+                        }
+                    }
+                    Action::Chord(ChordKey::Backspace, Mods { ctrl: true, alt: false }) => {
+                        self.apply(Op::Key(Key::BackspaceWord))
+                    }
+                    Action::Nav(_) | Action::Chord(..) => panic!("not modelled: {a:?}"),
+                    _ => {}
+                }
+            }
+            if self.reports {
+                kb.surrounding(&self.before, &self.after, false, true);
+            }
+        }
+
+        fn apply(&mut self, op: Op) {
+            match op {
+                Op::Commit(s) => {
+                    self.preedit.clear();
+                    self.before.push_str(&s);
+                }
+                Op::DeleteBefore { bytes, .. } => self.before.truncate(self.before.len() - bytes),
+                Op::Preedit(p) => self.preedit = p,
+                Op::Key(Key::Backspace) => {
+                    self.before.pop();
+                }
+                Op::Key(Key::BackspaceWord) => {
+                    let keep = self.before.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len();
+                    self.before.truncate(keep);
+                }
+                Op::Key(Key::Enter) => self.before.push('\n'),
+            }
+        }
+
+        fn tap(&mut self, kb: &mut Keyboard, key: &str) {
+            let t = kb.now + 1000;
+            let actions = tap(kb, key, t);
+            kb.actions.extend(actions);
+            self.follow(kb);
+        }
+
+        fn type_str(&mut self, kb: &mut Keyboard, s: &str) {
+            for c in s.chars() {
+                match c {
+                    ' ' => self.tap(kb, "{space}"),
+                    '\n' => self.tap(kb, "{enter}"),
+                    c => self.tap(kb, &c.to_string()),
+                }
+            }
+        }
+
+        /// Slide on the space bar.
+        fn slide(&mut self, kb: &mut Keyboard, dx: i32, dy: i32) {
+            kb.handle_events(vec![TouchEvent::TrackpadStart]);
+            self.follow(kb);
+            kb.handle_events(vec![TouchEvent::CursorMove { dx, dy }, TouchEvent::CursorEnd]);
+            self.follow(kb);
+        }
+
+        fn text(&self) -> (String, &str) {
+            (format!("{}{}", self.before, self.preedit), &self.after)
+        }
+    }
+
+    /// Arrows and Ctrl in every field: the built-in layouts show them in
+    /// terminals only, but a local layout can place them anywhere.
+    fn keyboard_with_arrows() -> Keyboard {
+        let mut kb = test_keyboard(&["en"]);
+        let mut row = parse_row("{ctrl} {left} {up}").unwrap();
+        row.iter_mut().for_each(|k| k.width = 2.0);
+        let letters = kb.layouts[0].layers.get_mut("letters").unwrap();
+        letters.rows.insert(0, RowDef { keys: row, height: 0.82 });
+        kb.rebuild();
+        kb
+    }
+
+    #[test]
+    fn space_after_sliding_the_cursor_is_not_a_double_space() {
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "hello world ");
+            c.slide(&mut kb, -1, 0);
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text(), ("Hello world ".into(), " "), "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn space_after_sliding_to_another_line_is_not_a_double_space() {
+        // The text before the cursor is the same as when "one" was typed.
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "one\ntwo ");
+            c.slide(&mut kb, 0, -1);
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text().0, "One ", "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn space_after_an_arrow_key_is_not_a_double_space() {
+        for reports in [false, true] {
+            let mut kb = keyboard_with_arrows();
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "hello world ");
+            c.tap(&mut kb, "{left}");
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text(), ("Hello world ".into(), " "), "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn space_after_a_shortcut_is_not_a_double_space() {
+        for reports in [false, true] {
+            let mut kb = keyboard_with_arrows();
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "hello world ");
+            c.tap(&mut kb, "{ctrl}");
+            c.tap(&mut kb, "{backspace}");
+            assert_eq!(c.text().0, "Hello ");
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text().0, "Hello  ", "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn keys_after_sliding_away_from_unanswered_typing_act_at_the_cursor() {
+        for (key, expected) in [("{space}", "One "), ("{backspace}", "On")] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, true);
+            c.type_str(&mut kb, "one\n");
+            // The client falls behind until the cursor has moved.
+            c.reports = false;
+            c.type_str(&mut kb, "two ");
+            kb.handle_events(vec![TouchEvent::TrackpadStart, TouchEvent::CursorMove { dx: 0, dy: -1 }]);
+            c.reports = true;
+            c.follow(&mut kb);
+            c.tap(&mut kb, key);
+            assert_eq!(c.text().0, expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_late_report_after_a_cursor_key_does_not_turn_shift_on() {
+        let mut kb = test_keyboard(&["en"]);
+        let mut c = Client::new(&mut kb, true);
+        c.type_str(&mut kb, "hi. ");
+        // The client falls behind.
+        c.reports = false;
+        c.type_str(&mut kb, "bob");
+        assert_eq!(c.text().0, "Hi. Bob");
+        assert_eq!(kb.shift, Shift::Off);
+        // The cursor is at the end of the text and stays there.
+        kb.handle_events(vec![TouchEvent::TrackpadStart, TouchEvent::CursorMove { dx: 1, dy: 0 }]);
+        kb.take_actions();
+        kb.surrounding("Hi. ", "", false, true);
+        assert_eq!(kb.shift, Shift::Off);
+    }
+
+    #[test]
+    fn backspace_after_sliding_to_another_line_deletes_there() {
+        let mut kb = test_keyboard(&["en"]);
+        let mut c = Client::new(&mut kb, true);
+        c.type_str(&mut kb, "one\nthree");
+        c.slide(&mut kb, 0, -1);
+        c.tap(&mut kb, "{backspace}");
+        assert_eq!(c.text().0, "On");
+    }
+
+    #[test]
+    fn double_space_survives_opening_a_panel() {
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "hello ");
+            kb.open_panel(PanelKind::Clipboard);
+            c.follow(&mut kb);
+            kb.close_panel();
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text().0, "Hello. ", "reports: {reports}");
+        }
     }
 }

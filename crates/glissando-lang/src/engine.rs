@@ -176,6 +176,14 @@ pub struct Engine {
     /// A late surrounding-text report that matches one of them is an echo
     /// of our own typing, not an edit by the user.
     sent: VecDeque<(String, String)>,
+    /// The last report showed the text as our last edit left it, so no
+    /// report of an edit is still on its way.
+    answered: bool,
+    /// What `sent` held when the client got a key that it acts on itself
+    /// before it had answered our edits. A report that matches one of these
+    /// is either late or shows the cursor back at such a text, and cannot
+    /// tell which.
+    sent_before_key: VecDeque<(String, String)>,
     /// The client has a selection (anchor != cursor).
     selection: bool,
     /// The next surrounding-text report follows an edit whose result we
@@ -230,6 +238,8 @@ impl Engine {
             context_known: false,
             context_fresh: false,
             sent: VecDeque::new(),
+            answered: false,
+            sent_before_key: VecDeque::new(),
             selection: false,
             trust_next: false,
             suggestions: Vec::new(),
@@ -283,6 +293,8 @@ impl Engine {
         self.context_known = false;
         self.context_fresh = false;
         self.sent.clear();
+        self.answered = false;
+        self.sent_before_key.clear();
         self.selection = false;
         self.trust_next = false;
     }
@@ -317,6 +329,28 @@ impl Engine {
         self.context_stale();
     }
 
+    /// The client gets a key that it acts on itself, such as an arrow or a
+    /// shortcut. The text before the cursor can then be one we typed earlier
+    /// (the end of the line above, or the words left by Ctrl+Backspace), so
+    /// its report must not pass for a late echo of that typing. Nor may a
+    /// report that really is late vouch for the cursor.
+    pub fn client_key(&mut self) {
+        self.context_stale();
+        if self.answered {
+            self.sent.clear();
+            return;
+        }
+        self.remember_sent();
+        for state in self.sent.drain(..) {
+            // A slide sends many keys with nothing typed between them.
+            if self.sent_before_key.back() != Some(&state) {
+                self.sent_before_key.push_back(state);
+            }
+        }
+        let excess = self.sent_before_key.len().saturating_sub(SENT_KEEP);
+        self.sent_before_key.drain(..excess);
+    }
+
     /// Surrounding text reported by the client; `selection` when the anchor
     /// differs from the cursor; `reply` when the report answers one of our
     /// own edits (it arrived right after we sent one). Returns true when the
@@ -343,6 +377,11 @@ impl Engine {
             }
             return false;
         }
+        let matches = |(b, a): &(String, String)| same_before(before, b) && same_after(after, a);
+        let before_key = self.sent_before_key.iter().any(matches);
+        if !before_key {
+            self.sent_before_key.clear();
+        }
         let echo = if same_before(before, &self.before) && same_after(after, &self.after) {
             if before.len() > self.before.len() {
                 self.before = keep_tail(before);
@@ -352,6 +391,7 @@ impl Engine {
             }
             // The word is not in the text: it is still a preedit.
             self.shown = None;
+            self.answered = true;
             true
         } else if self.word_before_cursor(before, after) {
             // The text without the word is what the client has once the
@@ -360,11 +400,13 @@ impl Engine {
             self.shown = Some(self.composing.clone());
             true
         } else {
-            self.sent.iter().any(|(b, a)| same_before(before, b) && same_after(after, a))
+            // One from before a cursor key is most likely late. It does not
+            // change our copy, and does not vouch for the cursor either.
+            before_key || self.sent.iter().any(matches)
         };
         if echo {
             if reply {
-                self.context_fresh = true;
+                self.context_fresh = !before_key;
             } else {
                 self.context_stale();
             }
@@ -423,6 +465,7 @@ impl Engine {
         self.context_known = true;
         self.sent.clear();
         self.remember_sent();
+        self.answered = true;
     }
 
     fn remember_with_preedit(&mut self) {
@@ -435,6 +478,7 @@ impl Engine {
     }
 
     fn push_sent(&mut self, before: String, after: String) {
+        self.answered = false;
         if self.sent.back().map(|(b, a)| *b == before && *a == after).unwrap_or(false) {
             return;
         }
@@ -1840,6 +1884,61 @@ mod tests {
         assert_eq!(e.delete_words(1), vec![Op::Preedit(String::new()), Op::Key(Key::Backspace)]);
         e.set_surrounding("hello ", "", false, true);
         assert_eq!(e.space(), vec![Op::Commit(" ".into()), Op::Preedit(String::new())]);
+    }
+
+    #[test]
+    fn a_report_from_before_a_client_key_is_not_trusted() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "ab cd");
+        e.commit_composing();
+        e.client_key();
+        // The client answers an edit from before the key.
+        e.set_surrounding("ab", "", false, true);
+        assert!(e.backspace().contains(&Op::Key(Key::Backspace)));
+    }
+
+    #[test]
+    fn the_commit_sent_with_a_client_key_does_not_vouch_for_the_cursor() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "hello");
+        e.commit_composing();
+        e.client_key();
+        e.set_surrounding("hello", "", false, true);
+        assert!(e.backspace().contains(&Op::Key(Key::Backspace)));
+        // A text that is new since the key shows where the cursor is.
+        e.set_surrounding("hel", "o", false, true);
+        assert!(e.context_ok());
+    }
+
+    #[test]
+    fn a_report_after_a_client_key_is_trusted_when_every_edit_was_answered() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "we go ");
+        e.set_surrounding("we go ", "", false, true);
+        // The cursor is at the end of the text and stays there.
+        for _ in 0..3 {
+            e.client_key();
+            assert!(!e.context_ok());
+            e.set_surrounding("we go ", "", false, true);
+            assert!(e.context_ok());
+        }
+        d.apply(&e.delete_words(1));
+        assert_eq!(d.shown(), "we ");
+    }
+
+    #[test]
+    fn a_late_report_after_a_long_slide_is_not_trusted() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "one\ntwo ");
+        for _ in 0..2 * SENT_KEEP {
+            e.client_key();
+        }
+        e.set_surrounding("one", "", false, true);
+        assert!(e.backspace().contains(&Op::Key(Key::Backspace)));
     }
 
     #[test]

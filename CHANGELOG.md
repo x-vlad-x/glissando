@@ -38,6 +38,12 @@
   the space bar ends a Backspace that is repeating. Holding Backspace and
   pressing Enter with a second finger could go on deleting in the next field,
   where GTK had selected all the text, so that text was lost
+- Space after moving the cursor by sliding on the space bar types a space. In
+  fields that never tell the keyboard their text, sliding back over the space
+  in `hello world ` and pressing Space replaced the `d` with a full stop. In
+  other fields this happened after sliding to the end of an earlier line, and
+  Backspace there could delete too much. Arrow keys and Ctrl shortcuts, which a
+  local layout can add, had the same fault
 
 ## 1.0.0-rc.5 – fifth release candidate
 
