@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Holding Backspace repeats in Telegram Desktop, sliding on the space bar
+  moves the cursor further than one character, and the symbols stay open
+  after Backspace. Telegram asks for the keyboard again after each of these
+  keys, and the keyboard took that for a new text field. Thanks to schematic
+  for the report (#60)
+
 ## 1.0.0-rc.5 – fifth release candidate
 
 The keyboard no longer covers the text field in Telephony, reported from an

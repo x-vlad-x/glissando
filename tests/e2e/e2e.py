@@ -299,6 +299,17 @@ def backspace_and_symbols(s):
     s.screenshot("symbols")
 
 
+@test
+def holding_backspace_repeats(s):
+    s.type("we go to the sea ")
+    s.wait(lambda: s.state()["text"] == "We go to the sea " and s.state()["preedit"] == "", "typed")
+    before = len(s.state()["text"])
+    bx, by = s.key_pos("{backspace}")
+    # 400 ms until the first repeat, then one deletion every 50 ms.
+    s.pointer(f"down {bx} {by}; sleep 1200; up")
+    s.wait(lambda: before - len(s.state()["text"] + s.state()["preedit"]) >= 6, "held backspace repeated")
+
+
 def click_moves_cursor_to_start(s):
     s.type("good hel")
     s.wait(lambda: s.state()["text"] == "Good " and s.state()["preedit"] == "hel", "word being composed")
