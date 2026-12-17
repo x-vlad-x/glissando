@@ -1001,6 +1001,8 @@ impl Engine {
 
     fn delete_words_ops(&mut self, n: u32) -> Vec<Op> {
         let mut ops = Vec::new();
+        // A space left before the deleted words is not the first of a pair.
+        self.last_was_space = false;
         if self.selection && self.composing.is_empty() {
             return self.delete_selection();
         }
@@ -1756,6 +1758,59 @@ mod tests {
         assert_eq!(e.delete_preview(1).as_deref(), Some("world "));
         d.apply(&e.delete_words(1));
         assert_eq!(d.shown(), "hello ");
+    }
+
+    #[test]
+    fn space_after_deleting_words_is_not_a_double_space() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "hello world ");
+        e.set_surrounding("hello world ", "", false, true);
+        d.apply(&e.delete_words(1));
+        e.set_surrounding("hello ", "", false, true);
+        type_str(&mut e, &mut d, " ");
+        assert_eq!(d.shown(), "hello  ");
+    }
+
+    #[test]
+    fn space_after_deleting_words_is_not_a_double_space_in_a_field_without_text() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        e.set_field(FieldInfo::default());
+        type_str(&mut e, &mut d, "hello world ");
+        assert!(!e.context_known());
+        d.apply(&e.delete_words(1));
+        assert_eq!(d.shown(), "hello ");
+        type_str(&mut e, &mut d, " ");
+        assert_eq!(d.shown(), "hello  ");
+    }
+
+    #[test]
+    fn space_after_deleting_the_composing_word_is_not_a_double_space() {
+        for reports in [true, false] {
+            let mut e = engine();
+            let mut d = Doc::default();
+            if !reports {
+                e.set_field(FieldInfo::default());
+            }
+            type_str(&mut e, &mut d, "hello wor");
+            d.apply(&e.delete_words(1));
+            assert_eq!(d.shown(), "hello ");
+            type_str(&mut e, &mut d, " ");
+            assert_eq!(d.shown(), "hello  ");
+        }
+    }
+
+    #[test]
+    fn space_after_deleting_a_selection_is_not_a_double_space() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "hello world ");
+        // "world " is selected, with the cursor at its end.
+        assert!(!e.set_surrounding("hello world ", "", true, true));
+        assert_eq!(e.delete_words(1), vec![Op::Preedit(String::new()), Op::Key(Key::Backspace)]);
+        e.set_surrounding("hello ", "", false, true);
+        assert_eq!(e.space(), vec![Op::Commit(" ".into()), Op::Preedit(String::new())]);
     }
 
     #[test]

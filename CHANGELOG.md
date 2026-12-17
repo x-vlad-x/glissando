@@ -13,6 +13,8 @@
   the words it counts, in fields that never tell the keyboard their text, such
   as those in Telegram Desktop. Both deleted single letters there, and still do
   in password and PIN fields, where a word could be the whole password
+- Space after sliding left from Backspace to delete words types a space. Right
+  after `hello world `, deleting `world` and pressing Space gave `hello. `
 
 ## 1.0.0-rc.5 – fifth release candidate
 
