@@ -7,6 +7,8 @@
   after Backspace. Telegram asks for the keyboard again after each of these
   keys, and the keyboard took that for a new text field. Thanks to schematic
   for the report (#60)
+- A held Backspace vibrates once, when it is pressed, instead of at every
+  repeated deletion
 
 ## 1.0.0-rc.5 – fifth release candidate
 
