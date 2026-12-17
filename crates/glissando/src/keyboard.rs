@@ -10,7 +10,7 @@ use crate::theme::Metrics;
 use glissando_config::{Config, OneHanded};
 use glissando_core::geometry::{GeometryParams, LayerGeometry, Rect};
 use glissando_core::layout::{KeyAction, KeyDef, KeyStyle, Layer, Layout, RowDef, parse_row};
-use glissando_core::text::CasePattern;
+use glissando_core::text::{CasePattern, chars_for_words_back, tail_bytes};
 use glissando_core::touch::{KeyKind, TouchConfig, TouchEvent, TouchMachine};
 use glissando_lang::engine::{Engine, FieldInfo, Op, Purpose, SuggestionKind};
 use glissando_lang::search::SpatialModel;
@@ -622,6 +622,14 @@ impl Keyboard {
         }
     }
 
+    /// Ends the emoji search. A Backspace still held or sliding was meant for
+    /// the query and must not go on in the app's field.
+    fn close_search(&mut self) {
+        self.emoji_search = None;
+        let ev = self.touch.cancel_backspace();
+        self.handle_events(ev);
+    }
+
     /// Keys type into the emoji search query while searching.
     fn search_key(&mut self, action: &KeyAction) -> bool {
         let Some(q) = &mut self.emoji_search else { return false };
@@ -630,13 +638,11 @@ impl Keyboard {
             KeyAction::Space => q.push(' '),
             KeyAction::Backspace => {
                 if q.pop().is_none() {
-                    self.emoji_search = None;
+                    self.close_search();
                     self.open_panel(PanelKind::Emoji);
                 }
             }
-            KeyAction::Enter | KeyAction::Hide => {
-                self.emoji_search = None;
-            }
+            KeyAction::Enter | KeyAction::Hide => self.close_search(),
             KeyAction::Shift | KeyAction::Layer(_) => return false,
             _ => {}
         }
@@ -867,7 +873,7 @@ impl Keyboard {
             StripTap::Hide => self.actions.push(Action::Hide),
             StripTap::OneHanded => self.toggle_one_handed(),
             StripTap::SearchBack => {
-                self.emoji_search = None;
+                self.close_search();
                 self.open_panel(PanelKind::Emoji);
             }
             StripTap::Emoji(e) => {
@@ -1113,6 +1119,10 @@ impl Keyboard {
             }
             PanelHit::Search => {
                 self.close_panel();
+                // A slide that began before the search counts the words of
+                // the app's field, not of the query.
+                let ev = self.touch.cancel_backspace();
+                self.handle_events(ev);
                 self.emoji_search = Some(String::new());
                 self.switch_layer("letters");
             }
@@ -1243,7 +1253,17 @@ impl Keyboard {
         if !events.is_empty() && self.log_input() {
             eprintln!("touch events {events:?}");
         }
+        let searching = self.emoji_search.is_some();
         for e in events {
+            // An earlier event of this batch closed the search: a Backspace
+            // after it was still meant for the query.
+            if searching
+                && self.emoji_search.is_none()
+                && let TouchEvent::Activate { key, .. } | TouchEvent::Repeat { key, .. } = e
+                && self.keys.get(key).is_some_and(|k| k.def.action == KeyAction::Backspace)
+            {
+                continue;
+            }
             match e {
                 TouchEvent::Pressed { key } => {
                     if !self.pressed.contains(&key) {
@@ -1301,6 +1321,12 @@ impl Keyboard {
                 TouchEvent::Repeat { count, .. } => {
                     // The first repeat event duplicates the press-activation.
                     if count > 1 {
+                        if let Some(q) = &mut self.emoji_search {
+                            // Holding clears the query. Only a new press on
+                            // the empty query closes the search.
+                            q.pop();
+                            continue;
+                        }
                         // Private fields go on letter by letter, at the same
                         // pace.
                         let ops = if count <= 25 || self.field.private() {
@@ -1336,7 +1362,11 @@ impl Keyboard {
                     self.strip_message = if words == 0 {
                         None
                     } else {
-                        let shown = match self.engine.delete_preview(words) {
+                        let text = match &self.emoji_search {
+                            Some(q) => Some(last_words(q, words).to_string()),
+                            None => self.engine.delete_preview(words),
+                        };
+                        let shown = match text {
                             Some(text) => {
                                 let tail: Vec<char> = text.chars().rev().take(40).collect();
                                 tail.into_iter().rev().collect::<String>().trim().to_string()
@@ -1351,6 +1381,10 @@ impl Keyboard {
                 }
                 TouchEvent::DeleteCommit { words } => {
                     self.strip_message = None;
+                    if let Some(q) = &mut self.emoji_search {
+                        q.truncate(q.len() - last_words(q, words).len());
+                        continue;
+                    }
                     let ops = self.engine.delete_words(words);
                     self.push_ops(ops);
                     self.update_autoshift();
@@ -1569,6 +1603,11 @@ enum StripTap {
     None,
 }
 
+/// The last `n` words of `text`, as a slide from Backspace counts them.
+fn last_words(text: &str, n: u32) -> &str {
+    &text[text.len() - tail_bytes(text, chars_for_words_back(text, n))..]
+}
+
 /// The key a tap sends when Ctrl/Alt are latched (None: typed as usual).
 fn chord_key(a: &KeyAction) -> Option<ChordKey> {
     Some(match a {
@@ -1783,6 +1822,142 @@ mod tests {
         kb.surrounding("correct horse", "", false, true);
         kb.handle_events(vec![TouchEvent::DeletePreview { words: 1 }]);
         assert_eq!(kb.strip_message, Some(("⌫ × 1".to_string(), true)));
+    }
+
+    /// A keyboard searching for an emoji while the field behind has text.
+    fn searching_keyboard(query: &str) -> Keyboard {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("correct horse", "", false, true);
+        kb.emoji_search = Some(query.to_string());
+        kb.take_actions();
+        kb
+    }
+
+    fn sent_to_the_app(kb: &mut Keyboard) -> Vec<Action> {
+        kb.take_actions().into_iter().filter(|a| !matches!(a, Action::Haptic(_))).collect()
+    }
+
+    #[test]
+    fn a_held_backspace_clears_only_the_emoji_query() {
+        let mut kb = searching_keyboard("cat");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        // Long enough to go on to whole words.
+        for t in (400..=2900).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 2910);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search.as_deref(), Some(""), "the search stays open for another query");
+    }
+
+    #[test]
+    fn a_backspace_that_closes_the_search_does_not_go_on_into_the_field() {
+        let mut kb = searching_keyboard("");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        for t in (400..=2900).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 2910);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search, None);
+        assert!(kb.panel.is_some(), "back in the emoji panel");
+    }
+
+    #[test]
+    fn closing_the_search_with_another_finger_stops_a_held_backspace() {
+        let mut kb = searching_keyboard("cat");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.timer(400);
+        let (ex, ey) = center(&kb, "{enter}");
+        kb.touch_down(2, ex, ey, 410);
+        kb.touch_up(2, ex, ey, 440);
+        assert_eq!(kb.emoji_search, None);
+        for t in (450..=2900).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 2910);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+    }
+
+    #[test]
+    fn two_held_backspaces_that_close_the_search_spare_the_field() {
+        let mut kb = searching_keyboard("");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_down(2, x, y, 30);
+        // One late wakeup reports both fingers at once.
+        kb.timer(500);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search, None);
+    }
+
+    #[test]
+    fn closing_the_search_keeps_the_other_fingers() {
+        let mut kb = searching_keyboard("cat");
+        let (ex, ey) = center(&kb, "{enter}");
+        let (hx, hy) = center(&kb, "h");
+        kb.touch_down(1, ex, ey, 0);
+        kb.touch_down(2, hx, hy, 50);
+        kb.touch_up(1, ex, ey, 80);
+        assert_eq!(kb.emoji_search, None);
+        kb.touch_up(2, hx, hy, 120);
+        assert!(!sent_to_the_app(&mut kb).is_empty(), "the letter is typed");
+
+        let mut kb = searching_keyboard("cat");
+        let (sx, sy) = center(&kb, "{shift}");
+        kb.touch_down(1, sx, sy, 0);
+        assert_eq!(kb.shift, Shift::Once);
+        kb.touch_down(2, ex, ey, 50);
+        kb.touch_up(2, ex, ey, 80);
+        kb.touch_up(1, sx, sy, 120);
+        assert_eq!(kb.shift, Shift::Off, "a held shift ends with its finger");
+    }
+
+    #[test]
+    fn sliding_from_backspace_deletes_words_of_the_emoji_query() {
+        let mut kb = searching_keyboard("red big cat");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_motion(1, x - 20.0, y, 10);
+        assert_eq!(kb.strip_message, Some(("⌫ cat".to_string(), true)));
+        kb.touch_motion(1, x - 57.0, y, 20);
+        assert_eq!(kb.strip_message, Some(("⌫ big cat".to_string(), true)));
+        kb.touch_up(1, x - 57.0, y, 30);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search.as_deref(), Some("red "));
+        assert_eq!(kb.strip_message, None);
+    }
+
+    #[test]
+    fn opening_the_search_ends_a_slide_that_began_before_it() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("correct horse", "", false, true);
+        let (ex, ey) = center(&kb, "{emoji}");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, ex, ey, 0);
+        kb.touch_down(2, x, y, 10);
+        kb.touch_motion(2, x - 20.0, y, 20);
+        assert_eq!(kb.strip_message, Some(("⌫ horse".to_string(), true)));
+        kb.touch_up(1, ex, ey, 30);
+        assert!(kb.panel.is_some(), "the emoji panel opens");
+        kb.take_actions();
+        kb.panel_hit(PanelHit::Search);
+        assert_eq!(kb.strip_message, None);
+        if let Some(q) = &mut kb.emoji_search {
+            q.push_str("cat");
+        }
+        kb.touch_up(2, x - 20.0, y, 40);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search.as_deref(), Some("cat"));
     }
 
     pub fn test_keyboard(layouts: &[&str]) -> Keyboard {

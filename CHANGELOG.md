@@ -25,6 +25,8 @@
   sets a hint the keyboard does not know. The keyboard then ignored all hints
   of the field, so suggestions, learning and glide typing were on, unless it
   was a password or PIN field. No app is known to do this
+- Holding Backspace or sliding left from it during an emoji search edits the
+  search. Both used to delete text in the app's field behind it
 
 ## 1.0.0-rc.5 – fifth release candidate
 
