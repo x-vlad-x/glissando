@@ -894,7 +894,7 @@ impl Engine {
     fn backspace_ops(&mut self) -> Vec<Op> {
         let mut ops = Vec::new();
         self.last_was_space = false;
-        if self.selection && self.composing.is_empty() {
+        if self.deletes_selection() {
             return self.delete_selection();
         }
         if !self.composing.is_empty() {
@@ -980,6 +980,12 @@ impl Engine {
         ops
     }
 
+    /// Backspace deletes the selection in the app, not the text before the
+    /// cursor.
+    pub fn deletes_selection(&self) -> bool {
+        self.selection && self.composing.is_empty()
+    }
+
     fn after_is_boundary(&self) -> bool {
         self.after.chars().next().map(|c| !is_word_char(c)).unwrap_or(true)
     }
@@ -1004,7 +1010,7 @@ impl Engine {
         let mut ops = Vec::new();
         // A space left before the deleted words is not the first of a pair.
         self.last_was_space = false;
-        if self.selection && self.composing.is_empty() {
+        if self.deletes_selection() {
             return self.delete_selection();
         }
         if !self.composing.is_empty() {
@@ -1063,9 +1069,9 @@ impl Engine {
     }
 
     /// Preview for the backspace glide: the text that would be deleted, if
-    /// it is known and may be shown.
+    /// it is known and may be shown. The text of a selection is not known.
     pub fn delete_preview(&self, n: u32) -> Option<String> {
-        if self.private() {
+        if self.private() || self.deletes_selection() {
             return None;
         }
         if !self.context_ok() {
@@ -1759,6 +1765,18 @@ mod tests {
         assert_eq!(e.backspace(), vec![Op::Preedit(String::new()), Op::Key(Key::Backspace)]);
         // Whatever the client reports next is the new context.
         assert!(!e.set_surrounding("he", "", false, true));
+    }
+
+    #[test]
+    fn a_selection_has_no_word_preview() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "hello world ");
+        assert!(!e.deletes_selection());
+        e.set_surrounding("hello world ", "", true, true);
+        assert!(e.deletes_selection());
+        assert_eq!(e.delete_preview(1), None, "the words before the cursor stay");
+        assert_eq!(e.delete_words(2), vec![Op::Preedit(String::new()), Op::Key(Key::Backspace)]);
     }
 
     #[test]

@@ -30,6 +30,8 @@
 - The text shown while sliding left from Backspace disappears when the slide is
   cut short, for example because the field turned into a password field. It
   used to stay in the suggestion strip until the next key press
+- Sliding left from Backspace with text selected no longer shows the words
+  before the cursor. Only the selection is deleted then
 
 ## 1.0.0-rc.5 – fifth release candidate
 

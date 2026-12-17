@@ -1371,6 +1371,9 @@ impl Keyboard {
                     } else {
                         let text = match &self.emoji_search {
                             Some(q) => Some(last_words(q, words).to_string()),
+                            // One deletion takes the selection, whatever the
+                            // count. We do not know its text.
+                            None if self.engine.deletes_selection() => Some(String::new()),
                             None => self.engine.delete_preview(words),
                         };
                         let shown = match text {
@@ -1382,7 +1385,7 @@ impl Keyboard {
                             // show the count.
                             None => format!("× {words}"),
                         };
-                        Some(format!("⌫ {shown}"))
+                        Some(format!("⌫ {shown}").trim_end().to_string())
                     };
                     self.actions.push(Action::Haptic(Haptic::Tick));
                 }
@@ -2022,6 +2025,17 @@ mod tests {
         assert_eq!(kb.view(20).strip.message, Some(("⌫ horse".to_string(), true)));
         kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
         assert_eq!(kb.view(30).strip.message, message);
+    }
+
+    #[test]
+    fn the_delete_preview_of_a_selection_names_no_words() {
+        for purpose in [Purpose::Normal, Purpose::Password] {
+            let mut kb = test_keyboard(&["en"]);
+            kb.activate(FieldInfo { purpose, ..Default::default() });
+            kb.surrounding("correct horse", "", true, true);
+            kb.handle_events(vec![TouchEvent::DeletePreview { words: 2 }]);
+            assert_eq!(kb.delete_preview.as_deref(), Some("⌫"), "{purpose:?}");
+        }
     }
 
     pub fn test_keyboard(layouts: &[&str]) -> Keyboard {
