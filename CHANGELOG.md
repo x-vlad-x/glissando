@@ -21,6 +21,10 @@
   the whole password. A held Backspace no longer slows down there
 - Space after sliding left from Backspace to delete words types a space. Right
   after `hello world `, deleting `world` and pressing Space gave `hello. `
+- A field an app marks as hidden or sensitive stays private when the app also
+  sets a hint the keyboard does not know. The keyboard then ignored all hints
+  of the field, so suggestions, learning and glide typing were on, unless it
+  was a password or PIN field. No app is known to do this
 
 ## 1.0.0-rc.5 – fifth release candidate
 
