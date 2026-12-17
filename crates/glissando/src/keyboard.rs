@@ -80,8 +80,6 @@ pub enum Action {
     Resize,
     /// Persist a configuration change made from the keyboard itself.
     SaveConfig,
-    /// Paste the given clipboard history entry.
-    Paste(String),
     /// Start local speech recognition in the given language ("auto" allowed).
     VoiceStart(String),
     VoiceStop,
@@ -1135,7 +1133,11 @@ impl Keyboard {
                 self.emoji_search = Some(String::new());
                 self.switch_layer("letters");
             }
-            PanelHit::Paste(text) => self.actions.push(Action::Paste(text)),
+            PanelHit::Paste(text) => {
+                let ops = self.engine.insert_raw(&text);
+                self.push_ops(ops);
+                self.update_autoshift();
+            }
             PanelHit::Backspace => {
                 let ops = self.engine.backspace();
                 self.push_ops(ops);
@@ -2357,7 +2359,7 @@ mod typing_tests {
     }
 }
 
-/// Keys that change the client's text or cursor without the engine typing it.
+/// Keys and pastes that change the client's text or cursor without the engine typing it.
 #[cfg(test)]
 mod client_edit_tests {
     use super::tests::{tap, test_keyboard};
@@ -2449,6 +2451,11 @@ mod client_edit_tests {
             kb.handle_events(vec![TouchEvent::TrackpadStart]);
             self.follow(kb);
             kb.handle_events(vec![TouchEvent::CursorMove { dx, dy }, TouchEvent::CursorEnd]);
+            self.follow(kb);
+        }
+
+        fn hit(&mut self, kb: &mut Keyboard, hit: PanelHit) {
+            kb.panel_hit(hit);
             self.follow(kb);
         }
 
@@ -2562,6 +2569,36 @@ mod client_edit_tests {
         c.slide(&mut kb, 0, -1);
         c.tap(&mut kb, "{backspace}");
         assert_eq!(c.text().0, "On");
+    }
+
+    #[test]
+    fn space_after_a_paste_is_not_a_double_space() {
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "hello ");
+            kb.open_panel(PanelKind::Clipboard);
+            c.hit(&mut kb, PanelHit::Paste("foo".into()));
+            kb.close_panel();
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text().0, "Hello foo ", "reports: {reports}");
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text().0, "Hello foo. ", "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn a_letter_after_a_paste_is_not_a_capital() {
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            assert_eq!(kb.shift, Shift::Once);
+            kb.open_panel(PanelKind::Clipboard);
+            c.hit(&mut kb, PanelHit::Paste("foo".into()));
+            kb.close_panel();
+            c.type_str(&mut kb, "b");
+            assert_eq!(c.text().0, "foob", "reports: {reports}");
+        }
     }
 
     #[test]

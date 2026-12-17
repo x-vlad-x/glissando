@@ -47,6 +47,10 @@
 - Backspace after replacing selected text with an emoji or by voice deletes one
   letter. The keyboard still counted the replaced text, so it could delete what
   came before it
+- Space after pasting from the clipboard panel types a space in fields that
+  never tell the keyboard their text. Pasting `foo` after `hello ` and pressing
+  Space gave `hello fo. `. A letter typed after pasting into such a field while
+  it was empty is no longer a capital
 
 ## 1.0.0-rc.5 – fifth release candidate
 
