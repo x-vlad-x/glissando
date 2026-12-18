@@ -13,7 +13,8 @@
   the words it counts, in fields that never tell the keyboard their text, such
   as those in Telegram Desktop. Both deleted single letters there, and still do
   in password, PIN and other sensitive fields, where a word could be the whole
-  password
+  password. The slide shows how many words it deletes there, beyond the word
+  being typed, since the rest of the text is not known
 - Sliding left from Backspace in a password, PIN or other sensitive field no
   longer shows the text to be deleted in the suggestion strip, only the count.
   The slide and a held Backspace delete single letters there, also when the app
@@ -55,7 +56,8 @@
   together with the pasted one as a word pair, and a pasted word changed with
   Backspace was stored as a new word. Pairs now start only with a word that was
   typed, glided or dictated since the keyboard started, which also covers text
-  pasted from an app's own menu
+  pasted from an app's own menu. A word reopened with Backspace from text that
+  was already in the field is not stored either
 - With personalization off, no word is stored any more. Undoing an
   autocorrection with Backspace, or picking the word as typed from the
   suggestions, still saved that word to the learned words
