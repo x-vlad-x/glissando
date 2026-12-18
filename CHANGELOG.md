@@ -34,6 +34,10 @@
   before the cursor. Only the selection is deleted then
 - A letter picked from a long-press popup during an emoji search goes into the
   search. It used to be typed into the app's field behind it
+- Tapping another key, picking a letter from a long-press popup or sliding on
+  the space bar ends a Backspace that is repeating. Holding Backspace and
+  pressing Enter with a second finger could go on deleting in the next field,
+  where GTK had selected all the text, so that text was lost
 
 ## 1.0.0-rc.5 – fifth release candidate
 

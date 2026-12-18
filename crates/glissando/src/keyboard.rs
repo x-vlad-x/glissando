@@ -1250,6 +1250,16 @@ impl Keyboard {
         }
     }
 
+    /// Another key ends a held Backspace. Enter may move the focus, and the
+    /// next repeat would reach the new field before the client tells us.
+    /// Returns whether one was held.
+    fn end_backspace_repeat(&mut self) -> bool {
+        let ev = self.touch.end_backspace_repeat();
+        let ended = !ev.is_empty();
+        self.handle_events(ev);
+        ended
+    }
+
     /// Touch logs show which keys were pressed, so private fields stay out.
     fn input_loggable(&self) -> bool {
         !self.field.private()
@@ -1264,11 +1274,11 @@ impl Keyboard {
             eprintln!("touch events {events:?}");
         }
         let searching = self.emoji_search.is_some();
+        let mut backspace_ended = false;
         for e in events {
-            // An earlier event of this batch closed the search: a Backspace
-            // after it was still meant for the query.
-            if searching
-                && self.emoji_search.is_none()
+            // An earlier event of this batch closed the search, or ended a
+            // held Backspace: a Backspace after it was meant for before.
+            if (backspace_ended || (searching && self.emoji_search.is_none()))
                 && let TouchEvent::Activate { key, .. } | TouchEvent::Repeat { key, .. } = e
                 && self.keys.get(key).is_some_and(|k| k.def.action == KeyAction::Backspace)
             {
@@ -1306,6 +1316,9 @@ impl Keyboard {
                         self.set_shift(s);
                         continue;
                     }
+                    if action != KeyAction::Backspace {
+                        backspace_ended |= self.end_backspace_repeat();
+                    }
 
                     let t = self.to_units(x, y);
                     self.activate_key_action(&action, Some(t));
@@ -1321,7 +1334,10 @@ impl Keyboard {
                     self.open_popup(key);
                 }
                 TouchEvent::PopupMove { x, y } => self.popup_select(x, y),
-                TouchEvent::PopupCommit => self.popup_commit(),
+                TouchEvent::PopupCommit => {
+                    backspace_ended |= self.end_backspace_repeat();
+                    self.popup_commit();
+                }
                 TouchEvent::Repeat { key, count } if self.keys[key].def.action != KeyAction::Backspace => {
                     if count > 1 {
                         let action = self.keys[key].def.action.clone();
@@ -1352,6 +1368,7 @@ impl Keyboard {
                     }
                 }
                 TouchEvent::CursorStart | TouchEvent::TrackpadStart => {
+                    backspace_ended |= self.end_backspace_repeat();
                     let ops = self.engine.commit_composing();
                     self.push_ops(ops);
                     self.preview = None;
@@ -1844,6 +1861,100 @@ mod tests {
         kb.touch_up(1, x, y, 2910);
 
         assert!(!kb.take_actions().iter().any(|a| matches!(a, Action::Ops(_))));
+    }
+
+    #[test]
+    fn another_key_ends_a_held_backspace() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("one two three four five", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        for t in (400..=700).step_by(50) {
+            kb.timer(t);
+        }
+        // Enter may move the focus to the next field, and the client tells
+        // us only after the next repeat could have reached it.
+        let (ex, ey) = center(&kb, "{enter}");
+        kb.touch_down(2, ex, ey, 710);
+        kb.touch_up(2, ex, ey, 740);
+        let actions = sent_to_the_app(&mut kb);
+        assert!(!actions.is_empty(), "Enter is sent");
+        for t in (750..=1600).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 1610);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+    }
+
+    #[test]
+    fn a_slide_on_the_space_bar_ends_a_held_backspace() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("one two three four five", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        let deletes = |actions: &[Action]| {
+            actions.iter().any(|a| {
+                matches!(a, Action::Ops(ops) if ops.iter().any(|op| matches!(
+                    op,
+                    Op::DeleteBefore { .. } | Op::Key(Key::Backspace) | Op::Key(Key::BackspaceWord)
+                )))
+            })
+        };
+        for t in (400..=700).step_by(50) {
+            kb.timer(t);
+        }
+        assert!(deletes(&sent_to_the_app(&mut kb)), "Backspace repeats");
+        let (sx, sy) = center(&kb, "{space}");
+        kb.touch_down(2, sx, sy, 710);
+        kb.touch_motion(2, sx - 30.0, sy, 720);
+        let slide = sent_to_the_app(&mut kb);
+        assert!(slide.iter().any(|a| matches!(a, Action::Nav(_))), "the slide moves the cursor: {slide:?}");
+        for t in (750..=1600).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(2, sx - 30.0, sy, 1605);
+        kb.touch_up(1, x, y, 1610);
+
+        let after = sent_to_the_app(&mut kb);
+        assert!(!deletes(&after), "{after:?}");
+    }
+
+    #[test]
+    fn a_backspace_tap_under_another_key_still_deletes() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("one two", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        let (ex, ey) = center(&kb, "e");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_down(2, ex, ey, 40);
+        kb.touch_up(2, ex, ey, 90);
+        kb.touch_up(1, x, y, 150);
+
+        let ops: Vec<Vec<Op>> = sent_to_the_app(&mut kb)
+            .into_iter()
+            .filter_map(|a| if let Action::Ops(ops) = a { Some(ops) } else { None })
+            .collect();
+        assert_eq!(ops, vec![vec![Op::Preedit("e".into())], vec![Op::Preedit(String::new())]]);
+    }
+
+    #[test]
+    fn a_backspace_that_finishes_a_letter_by_rollover_still_deletes() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("one two", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        let (ex, ey) = center(&kb, "e");
+        kb.touch_down(2, ex, ey, 0);
+        kb.touch_down(1, x, y, 40);
+        kb.touch_up(2, ex, ey, 90);
+        kb.touch_up(1, x, y, 150);
+
+        let ops: Vec<Vec<Op>> = sent_to_the_app(&mut kb)
+            .into_iter()
+            .filter_map(|a| if let Action::Ops(ops) = a { Some(ops) } else { None })
+            .collect();
+        assert_eq!(ops, vec![vec![Op::Preedit("e".into())], vec![Op::Preedit(String::new())]]);
+        assert!(kb.pressed.is_empty());
     }
 
     #[test]
