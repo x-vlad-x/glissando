@@ -56,11 +56,12 @@ glissando is private by construction:
 
   Clipboard entries offered with a password-manager hint MIME type are
   never recorded. Words containing digits or `@` are never learned.
-  Pasted words are not learned, alone or in a word pair: a pair starts only with
-  a word that was typed, glided or dictated since the keyboard started, so text
-  that was already in the field does not count either. Editing a pasted word,
-  keeping its spelling from the suggestions or undoing a correction to it does
-  not store it.
+  Words pasted from the clipboard panel are not learned, alone or in a word
+  pair: a pair starts only with a word that was typed, glided or dictated since
+  the keyboard started. Other text in the field, including text pasted from an
+  app's own menu, does not count either, unless the same word was typed, glided
+  or dictated since the keyboard started. Editing a pasted word, keeping its
+  spelling from the suggestions or undoing a correction to it does not store it.
 * **Licences and provenance** of bundled data: `data/dict/SOURCES.md`
   (AOSP word lists, Apache-2.0; Leipzig corpora, CC BY 4.0) and
   `data/emoji/LICENSE-UNICODE` (Unicode emoji/CLDR data).
