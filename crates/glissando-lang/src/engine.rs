@@ -605,6 +605,17 @@ impl Engine {
         self.active.iter().any(|&i| self.langs[i].knows(w))
     }
 
+    /// The user kept a word against the suggestions: store it so it is not
+    /// corrected again. This is learning too, so it obeys the same switch.
+    fn insist(&mut self, word: &str) {
+        if !self.settings.learn || self.private() {
+            return;
+        }
+        for &i in &self.active.clone() {
+            self.langs[i].user.insist(word);
+        }
+    }
+
     fn learn(&mut self, word: &str, prev: Option<&str>, lang: Option<usize>) {
         let foreign = std::mem::take(&mut self.foreign);
         if foreign || !self.settings.learn || self.private() || word.is_empty() {
@@ -1005,9 +1016,7 @@ impl Engine {
             let n = u.inserted.chars().count();
             self.delete_before(n, &mut ops);
             if !u.foreign {
-                for &i in &self.active.clone() {
-                    self.langs[i].user.insist(&u.original);
-                }
+                self.insist(&u.original);
             }
             let _ = u.lang;
             self.recompose(&u.original, &mut ops);
@@ -1202,9 +1211,7 @@ impl Engine {
             self.commit(&s.text, &mut ops);
             let prev = self.prev_word_before(&s.text);
             if s.kind == SuggestionKind::Verbatim && !self.foreign {
-                for &i in &self.active.clone() {
-                    self.langs[i].user.insist(&s.text);
-                }
+                self.insist(&s.text);
             }
             self.learn(&s.text, prev.as_deref(), None);
         }
@@ -2014,6 +2021,23 @@ mod tests {
         let user = &e.langs[0].user;
         let pairs = user.bigrams.keys().flat_map(|(a, b)| [a.clone(), b.clone()]);
         user.words.keys().cloned().chain(pairs).collect()
+    }
+
+    #[test]
+    fn nothing_is_stored_with_personalization_off() {
+        let mut e = engine();
+        e.settings.learn = false;
+        let mut d = Doc::default();
+        // Undo of an autocorrection.
+        type_str(&mut e, &mut d, "Helo \u{8}");
+        assert_eq!(e.composing(), "Helo");
+        type_str(&mut e, &mut d, " ");
+        // The typed word picked from the suggestions.
+        type_str(&mut e, &mut d, "glissando");
+        let i = e.suggestions().iter().position(|s| s.kind == SuggestionKind::Verbatim).unwrap();
+        d.apply(&e.pick(i));
+        assert_eq!(d.shown(), "Helo glissando ");
+        assert_eq!(learned(&e), Vec::<String>::new());
     }
 
     fn has_pair(e: &Engine, a: &str, b: &str) -> bool {

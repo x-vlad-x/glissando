@@ -56,6 +56,9 @@
   Backspace was stored as a new word. Pairs now start only with a word that was
   typed, glided or dictated since the keyboard started, which also covers text
   pasted from an app's own menu
+- With personalization off, no word is stored any more. Undoing an
+  autocorrection with Backspace, or picking the word as typed from the
+  suggestions, still saved that word to the learned words
 
 ## 1.0.0-rc.5 – fifth release candidate
 
