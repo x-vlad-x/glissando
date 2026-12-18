@@ -1234,6 +1234,9 @@ impl Keyboard {
         let Some(sel) = p.popup.selected else { return };
         match p.items[sel].clone() {
             PopupItem::Text(t) => {
+                if self.search_key(&KeyAction::Text(t.clone())) {
+                    return;
+                }
                 let ops = self.engine.text(&t, None);
                 self.push_ops(ops);
                 self.after_text();
@@ -1928,6 +1931,20 @@ mod tests {
 
         assert_eq!(sent_to_the_app(&mut kb), vec![]);
         assert_eq!(kb.emoji_search, None);
+    }
+
+    #[test]
+    fn a_letter_from_a_popup_goes_into_the_emoji_query() {
+        let mut kb = searching_keyboard("caf");
+        let (x, y) = center(&kb, "e");
+        kb.touch_down(1, x, y, 0);
+        kb.timer(400);
+        let p = kb.popup.as_ref().expect("long press opens the popup");
+        let Some(PopupItem::Text(letter)) = p.popup.selected.map(|i| p.items[i].clone()) else { panic!("no letter") };
+        kb.touch_up(1, x, y, 450);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search, Some(format!("caf{}", letter.to_lowercase())));
     }
 
     #[test]

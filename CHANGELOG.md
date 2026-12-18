@@ -32,6 +32,8 @@
   used to stay in the suggestion strip until the next key press
 - Sliding left from Backspace with text selected no longer shows the words
   before the cursor. Only the selection is deleted then
+- A letter picked from a long-press popup during an emoji search goes into the
+  search. It used to be typed into the app's field behind it
 
 ## 1.0.0-rc.5 – fifth release candidate
 
