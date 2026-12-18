@@ -25,6 +25,40 @@
   sets a hint the keyboard does not know. The keyboard then ignored all hints
   of the field, so suggestions, learning and glide typing were on, unless it
   was a password or PIN field. No app is known to do this
+- Holding Backspace or sliding left from it during an emoji search edits the
+  search. Both used to delete text in the app's field behind it
+- The text shown while sliding left from Backspace disappears when the slide is
+  cut short, for example because the field turned into a password field. It
+  used to stay in the suggestion strip until the next key press
+- Sliding left from Backspace with text selected no longer shows the words
+  before the cursor. Only the selection is deleted then
+- A letter picked from a long-press popup during an emoji search goes into the
+  search. It used to be typed into the app's field behind it
+- Tapping another key, picking a letter from a long-press popup or sliding on
+  the space bar ends a Backspace that is repeating. Holding Backspace and
+  pressing Enter with a second finger could go on deleting in the next field,
+  where GTK had selected all the text, so that text was lost
+- Space after moving the cursor by sliding on the space bar types a space. In
+  fields that never tell the keyboard their text, sliding back over the space
+  in `hello world ` and pressing Space replaced the `d` with a full stop. In
+  other fields this happened after sliding to the end of an earlier line, and
+  Backspace there could delete too much. Arrow keys and Ctrl shortcuts, which a
+  local layout can add, had the same fault
+- Backspace after replacing selected text with an emoji or by voice deletes one
+  letter. The keyboard still counted the replaced text, so it could delete what
+  came before it
+- Space after pasting from the clipboard panel types a space in fields that
+  never tell the keyboard their text. Pasting `foo` after `hello ` and pressing
+  Space gave `hello fo. `. A letter typed after pasting into such a field while
+  it was empty is no longer a capital
+- Pasted words are no longer learned. The word typed after a paste was stored
+  together with the pasted one as a word pair, and a pasted word changed with
+  Backspace was stored as a new word. Pairs now start only with a word that was
+  typed, glided or dictated since the keyboard started, which also covers text
+  pasted from an app's own menu
+- With personalization off, no word is stored any more. Undoing an
+  autocorrection with Backspace, or picking the word as typed from the
+  suggestions, still saved that word to the learned words
 
 ## 1.0.0-rc.5 – fifth release candidate
 

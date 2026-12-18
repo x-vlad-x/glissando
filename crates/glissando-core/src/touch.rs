@@ -228,6 +228,23 @@ impl TouchMachine {
         out
     }
 
+    /// Ends every touch on Backspace; other fingers go on.
+    pub fn cancel_backspace(&mut self) -> Vec<TouchEvent> {
+        let on_backspace = |p: &&Pointer| p.key.is_some_and(|k| self.kind(k) == KeyKind::Backspace);
+        let ids: Vec<u32> = self.pointers.iter().filter(on_backspace).map(|p| p.id).collect();
+        ids.into_iter().flat_map(|id| self.cancel(id)).collect()
+    }
+
+    /// Ends a Backspace that repeats. One that is still a tap fires when it
+    /// is lifted.
+    pub fn end_backspace_repeat(&mut self) -> Vec<TouchEvent> {
+        let repeating = |p: &&Pointer| {
+            matches!(p.mode, Mode::Repeating { .. }) && p.key.is_some_and(|k| self.kind(k) == KeyKind::Backspace)
+        };
+        let ids: Vec<u32> = self.pointers.iter().filter(repeating).map(|p| p.id).collect();
+        ids.into_iter().flat_map(|id| self.cancel(id)).collect()
+    }
+
     fn kind(&self, key: usize) -> KeyKind {
         self.kinds.get(key).copied().unwrap_or(KeyKind::Other { popup: false })
     }

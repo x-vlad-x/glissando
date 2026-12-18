@@ -10,7 +10,7 @@ use crate::theme::Metrics;
 use glissando_config::{Config, OneHanded};
 use glissando_core::geometry::{GeometryParams, LayerGeometry, Rect};
 use glissando_core::layout::{KeyAction, KeyDef, KeyStyle, Layer, Layout, RowDef, parse_row};
-use glissando_core::text::CasePattern;
+use glissando_core::text::{CasePattern, chars_for_words_back, tail_bytes};
 use glissando_core::touch::{KeyKind, TouchConfig, TouchEvent, TouchMachine};
 use glissando_lang::engine::{Engine, FieldInfo, Op, Purpose, SuggestionKind};
 use glissando_lang::search::SpatialModel;
@@ -80,8 +80,6 @@ pub enum Action {
     Resize,
     /// Persist a configuration change made from the keyboard itself.
     SaveConfig,
-    /// Paste the given clipboard history entry.
-    Paste(String),
     /// Start local speech recognition in the given language ("auto" allowed).
     VoiceStart(String),
     VoiceStop,
@@ -154,6 +152,9 @@ pub struct Keyboard {
     targets: Vec<(u32, Target)>,
     strip_pressed: Option<usize>,
     strip_message: Option<(String, bool)>,
+    /// What a slide from Backspace would delete, shown in the strip instead
+    /// of `strip_message` until the slide ends.
+    delete_preview: Option<String>,
     trail: Vec<(f32, f32, u32)>,
     /// When the glide trail started to fade; `None` once it has faded.
     trail_fade_from: Option<u32>,
@@ -214,6 +215,7 @@ impl Keyboard {
             targets: Vec::new(),
             strip_pressed: None,
             strip_message: None,
+            delete_preview: None,
             trail: Vec::new(),
             trail_fade_from: None,
             actions: Vec::new(),
@@ -426,8 +428,11 @@ impl Keyboard {
         let defs: Vec<KeyDef> =
             layer.rows.iter().flat_map(|r| r.keys.iter()).filter(|k| k.style != KeyStyle::Invisible).cloned().collect();
         let kinds = defs.iter().map(key_kind).collect();
-        let ev = self.touch.set_layer(geom.clone(), kinds);
-        drop(ev);
+        let ended = self.touch.set_layer(geom.clone(), kinds);
+        if ended.contains(&TouchEvent::DeleteCancel) {
+            // The slide ends here, and no later event would clear its preview.
+            self.delete_preview = None;
+        }
         self.keys = defs.into_iter().map(|def| LiveKey { def }).collect();
         self.geom = geom;
         let unit = self.geom.unit.max(1.0);
@@ -622,6 +627,14 @@ impl Keyboard {
         }
     }
 
+    /// Ends the emoji search. A Backspace still held or sliding was meant for
+    /// the query and must not go on in the app's field.
+    fn close_search(&mut self) {
+        self.emoji_search = None;
+        let ev = self.touch.cancel_backspace();
+        self.handle_events(ev);
+    }
+
     /// Keys type into the emoji search query while searching.
     fn search_key(&mut self, action: &KeyAction) -> bool {
         let Some(q) = &mut self.emoji_search else { return false };
@@ -630,13 +643,11 @@ impl Keyboard {
             KeyAction::Space => q.push(' '),
             KeyAction::Backspace => {
                 if q.pop().is_none() {
-                    self.emoji_search = None;
+                    self.close_search();
                     self.open_panel(PanelKind::Emoji);
                 }
             }
-            KeyAction::Enter | KeyAction::Hide => {
-                self.emoji_search = None;
-            }
+            KeyAction::Enter | KeyAction::Hide => self.close_search(),
             KeyAction::Shift | KeyAction::Layer(_) => return false,
             _ => {}
         }
@@ -652,6 +663,7 @@ impl Keyboard {
         {
             let ops = self.engine.commit_composing();
             self.push_ops(ops);
+            self.engine.client_key();
             self.actions.push(Action::Chord(key, self.mods));
             self.set_mods(Mods::default());
             return;
@@ -715,6 +727,7 @@ impl Keyboard {
     fn nav(&mut self, k: NavKey) {
         let ops = self.engine.commit_composing();
         self.push_ops(ops);
+        self.engine.client_key();
         self.actions.push(Action::Nav(k));
     }
 
@@ -867,7 +880,7 @@ impl Keyboard {
             StripTap::Hide => self.actions.push(Action::Hide),
             StripTap::OneHanded => self.toggle_one_handed(),
             StripTap::SearchBack => {
-                self.emoji_search = None;
+                self.close_search();
                 self.open_panel(PanelKind::Emoji);
             }
             StripTap::Emoji(e) => {
@@ -1113,10 +1126,18 @@ impl Keyboard {
             }
             PanelHit::Search => {
                 self.close_panel();
+                // A slide that began before the search counts the words of
+                // the app's field, not of the query.
+                let ev = self.touch.cancel_backspace();
+                self.handle_events(ev);
                 self.emoji_search = Some(String::new());
                 self.switch_layer("letters");
             }
-            PanelHit::Paste(text) => self.actions.push(Action::Paste(text)),
+            PanelHit::Paste(text) => {
+                let ops = self.engine.paste(&text);
+                self.push_ops(ops);
+                self.update_autoshift();
+            }
             PanelHit::Backspace => {
                 let ops = self.engine.backspace();
                 self.push_ops(ops);
@@ -1217,6 +1238,9 @@ impl Keyboard {
         let Some(sel) = p.popup.selected else { return };
         match p.items[sel].clone() {
             PopupItem::Text(t) => {
+                if self.search_key(&KeyAction::Text(t.clone())) {
+                    return;
+                }
                 let ops = self.engine.text(&t, None);
                 self.push_ops(ops);
                 self.after_text();
@@ -1228,6 +1252,16 @@ impl Keyboard {
                 }
             }
         }
+    }
+
+    /// Another key ends a held Backspace. Enter may move the focus, and the
+    /// next repeat would reach the new field before the client tells us.
+    /// Returns whether one was held.
+    fn end_backspace_repeat(&mut self) -> bool {
+        let ev = self.touch.end_backspace_repeat();
+        let ended = !ev.is_empty();
+        self.handle_events(ev);
+        ended
     }
 
     /// Touch logs show which keys were pressed, so private fields stay out.
@@ -1243,7 +1277,17 @@ impl Keyboard {
         if !events.is_empty() && self.log_input() {
             eprintln!("touch events {events:?}");
         }
+        let searching = self.emoji_search.is_some();
+        let mut backspace_ended = false;
         for e in events {
+            // An earlier event of this batch closed the search, or ended a
+            // held Backspace: a Backspace after it was meant for before.
+            if (backspace_ended || (searching && self.emoji_search.is_none()))
+                && let TouchEvent::Activate { key, .. } | TouchEvent::Repeat { key, .. } = e
+                && self.keys.get(key).is_some_and(|k| k.def.action == KeyAction::Backspace)
+            {
+                continue;
+            }
             match e {
                 TouchEvent::Pressed { key } => {
                     if !self.pressed.contains(&key) {
@@ -1276,6 +1320,9 @@ impl Keyboard {
                         self.set_shift(s);
                         continue;
                     }
+                    if action != KeyAction::Backspace {
+                        backspace_ended |= self.end_backspace_repeat();
+                    }
 
                     let t = self.to_units(x, y);
                     self.activate_key_action(&action, Some(t));
@@ -1291,7 +1338,10 @@ impl Keyboard {
                     self.open_popup(key);
                 }
                 TouchEvent::PopupMove { x, y } => self.popup_select(x, y),
-                TouchEvent::PopupCommit => self.popup_commit(),
+                TouchEvent::PopupCommit => {
+                    backspace_ended |= self.end_backspace_repeat();
+                    self.popup_commit();
+                }
                 TouchEvent::Repeat { key, count } if self.keys[key].def.action != KeyAction::Backspace => {
                     if count > 1 {
                         let action = self.keys[key].def.action.clone();
@@ -1301,6 +1351,12 @@ impl Keyboard {
                 TouchEvent::Repeat { count, .. } => {
                     // The first repeat event duplicates the press-activation.
                     if count > 1 {
+                        if let Some(q) = &mut self.emoji_search {
+                            // Holding clears the query. Only a new press on
+                            // the empty query closes the search.
+                            q.pop();
+                            continue;
+                        }
                         // Private fields go on letter by letter, at the same
                         // pace.
                         let ops = if count <= 25 || self.field.private() {
@@ -1316,11 +1372,13 @@ impl Keyboard {
                     }
                 }
                 TouchEvent::CursorStart | TouchEvent::TrackpadStart => {
+                    backspace_ended |= self.end_backspace_repeat();
                     let ops = self.engine.commit_composing();
                     self.push_ops(ops);
                     self.preview = None;
                 }
                 TouchEvent::CursorMove { dx, dy } => {
+                    self.engine.client_key();
                     let (kx, n) = if dx < 0 { (NavKey::Left, -dx) } else { (NavKey::Right, dx) };
                     for _ in 0..n {
                         self.actions.push(Action::Nav(kx));
@@ -1333,10 +1391,17 @@ impl Keyboard {
                 }
                 TouchEvent::CursorEnd => {}
                 TouchEvent::DeletePreview { words } => {
-                    self.strip_message = if words == 0 {
+                    self.delete_preview = if words == 0 {
                         None
                     } else {
-                        let shown = match self.engine.delete_preview(words) {
+                        let text = match &self.emoji_search {
+                            Some(q) => Some(last_words(q, words).to_string()),
+                            // One deletion takes the selection, whatever the
+                            // count. We do not know its text.
+                            None if self.engine.deletes_selection() => Some(String::new()),
+                            None => self.engine.delete_preview(words),
+                        };
+                        let shown = match text {
                             Some(text) => {
                                 let tail: Vec<char> = text.chars().rev().take(40).collect();
                                 tail.into_iter().rev().collect::<String>().trim().to_string()
@@ -1345,17 +1410,21 @@ impl Keyboard {
                             // show the count.
                             None => format!("× {words}"),
                         };
-                        Some((format!("⌫ {shown}"), true))
+                        Some(format!("⌫ {shown}").trim_end().to_string())
                     };
                     self.actions.push(Action::Haptic(Haptic::Tick));
                 }
                 TouchEvent::DeleteCommit { words } => {
-                    self.strip_message = None;
+                    self.delete_preview = None;
+                    if let Some(q) = &mut self.emoji_search {
+                        q.truncate(q.len() - last_words(q, words).len());
+                        continue;
+                    }
                     let ops = self.engine.delete_words(words);
                     self.push_ops(ops);
                     self.update_autoshift();
                 }
-                TouchEvent::DeleteCancel => self.strip_message = None,
+                TouchEvent::DeleteCancel => self.delete_preview = None,
                 TouchEvent::SwipeStart { .. } => {
                     self.preview = None;
                     self.pressed.clear();
@@ -1483,7 +1552,7 @@ impl Keyboard {
             strip: StripView {
                 items: items.into_iter().map(|(r, i, _)| (r, i)).collect(),
                 dividers,
-                message: self.strip_message.clone(),
+                message: self.delete_preview.clone().map(|p| (p, true)).or_else(|| self.strip_message.clone()),
             },
             strip_pressed: self.strip_pressed,
             trail,
@@ -1567,6 +1636,11 @@ enum StripTap {
     /// Finish the current word and append the emoji.
     WordEmoji(String),
     None,
+}
+
+/// The last `n` words of `text`, as a slide from Backspace counts them.
+fn last_words(text: &str, n: u32) -> &str {
+    &text[text.len() - tail_bytes(text, chars_for_words_back(text, n))..]
 }
 
 /// The key a tap sends when Ctrl/Alt are latched (None: typed as usual).
@@ -1773,16 +1847,350 @@ mod tests {
     }
 
     #[test]
+    fn a_held_backspace_stops_when_a_password_field_shows_its_text() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
+        kb.surrounding("correct horse", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        // Past the letters a hold deletes before it goes on to whole words.
+        for t in (400..=1900).step_by(50) {
+            kb.timer(t);
+        }
+        kb.activate(FieldInfo::default());
+        kb.surrounding("correct horse", "", false, true);
+        kb.take_actions();
+        for t in (1950..=2900).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 2910);
+
+        assert!(!kb.take_actions().iter().any(|a| matches!(a, Action::Ops(_))));
+    }
+
+    #[test]
+    fn another_key_ends_a_held_backspace() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("one two three four five", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        for t in (400..=700).step_by(50) {
+            kb.timer(t);
+        }
+        // Enter may move the focus to the next field, and the client tells
+        // us only after the next repeat could have reached it.
+        let (ex, ey) = center(&kb, "{enter}");
+        kb.touch_down(2, ex, ey, 710);
+        kb.touch_up(2, ex, ey, 740);
+        let actions = sent_to_the_app(&mut kb);
+        assert!(!actions.is_empty(), "Enter is sent");
+        for t in (750..=1600).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 1610);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+    }
+
+    #[test]
+    fn a_slide_on_the_space_bar_ends_a_held_backspace() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("one two three four five", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        let deletes = |actions: &[Action]| {
+            actions.iter().any(|a| {
+                matches!(a, Action::Ops(ops) if ops.iter().any(|op| matches!(
+                    op,
+                    Op::DeleteBefore { .. } | Op::Key(Key::Backspace) | Op::Key(Key::BackspaceWord)
+                )))
+            })
+        };
+        for t in (400..=700).step_by(50) {
+            kb.timer(t);
+        }
+        assert!(deletes(&sent_to_the_app(&mut kb)), "Backspace repeats");
+        let (sx, sy) = center(&kb, "{space}");
+        kb.touch_down(2, sx, sy, 710);
+        kb.touch_motion(2, sx - 30.0, sy, 720);
+        let slide = sent_to_the_app(&mut kb);
+        assert!(slide.iter().any(|a| matches!(a, Action::Nav(_))), "the slide moves the cursor: {slide:?}");
+        for t in (750..=1600).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(2, sx - 30.0, sy, 1605);
+        kb.touch_up(1, x, y, 1610);
+
+        let after = sent_to_the_app(&mut kb);
+        assert!(!deletes(&after), "{after:?}");
+    }
+
+    #[test]
+    fn a_backspace_tap_under_another_key_still_deletes() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("one two", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        let (ex, ey) = center(&kb, "e");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_down(2, ex, ey, 40);
+        kb.touch_up(2, ex, ey, 90);
+        kb.touch_up(1, x, y, 150);
+
+        let ops: Vec<Vec<Op>> = sent_to_the_app(&mut kb)
+            .into_iter()
+            .filter_map(|a| if let Action::Ops(ops) = a { Some(ops) } else { None })
+            .collect();
+        assert_eq!(ops, vec![vec![Op::Preedit("e".into())], vec![Op::Preedit(String::new())]]);
+    }
+
+    #[test]
+    fn a_backspace_that_finishes_a_letter_by_rollover_still_deletes() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("one two", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        let (ex, ey) = center(&kb, "e");
+        kb.touch_down(2, ex, ey, 0);
+        kb.touch_down(1, x, y, 40);
+        kb.touch_up(2, ex, ey, 90);
+        kb.touch_up(1, x, y, 150);
+
+        let ops: Vec<Vec<Op>> = sent_to_the_app(&mut kb)
+            .into_iter()
+            .filter_map(|a| if let Action::Ops(ops) = a { Some(ops) } else { None })
+            .collect();
+        assert_eq!(ops, vec![vec![Op::Preedit("e".into())], vec![Op::Preedit(String::new())]]);
+        assert!(kb.pressed.is_empty());
+    }
+
+    #[test]
     fn the_delete_preview_shows_only_the_count_in_private_fields() {
         let mut kb = test_keyboard(&["en"]);
         kb.surrounding("correct horse", "", false, true);
         kb.handle_events(vec![TouchEvent::DeletePreview { words: 1 }]);
-        assert_eq!(kb.strip_message, Some(("⌫ horse".to_string(), true)));
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ horse"));
 
         kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
         kb.surrounding("correct horse", "", false, true);
         kb.handle_events(vec![TouchEvent::DeletePreview { words: 1 }]);
-        assert_eq!(kb.strip_message, Some(("⌫ × 1".to_string(), true)));
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ × 1"));
+    }
+
+    /// A keyboard searching for an emoji while the field behind has text.
+    fn searching_keyboard(query: &str) -> Keyboard {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("correct horse", "", false, true);
+        kb.emoji_search = Some(query.to_string());
+        kb.take_actions();
+        kb
+    }
+
+    fn sent_to_the_app(kb: &mut Keyboard) -> Vec<Action> {
+        kb.take_actions().into_iter().filter(|a| !matches!(a, Action::Haptic(_))).collect()
+    }
+
+    #[test]
+    fn a_held_backspace_clears_only_the_emoji_query() {
+        let mut kb = searching_keyboard("cat");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        // Long enough to go on to whole words.
+        for t in (400..=2900).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 2910);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search.as_deref(), Some(""), "the search stays open for another query");
+    }
+
+    #[test]
+    fn a_backspace_that_closes_the_search_does_not_go_on_into_the_field() {
+        let mut kb = searching_keyboard("");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        for t in (400..=2900).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 2910);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search, None);
+        assert!(kb.panel.is_some(), "back in the emoji panel");
+    }
+
+    #[test]
+    fn closing_the_search_with_another_finger_stops_a_held_backspace() {
+        let mut kb = searching_keyboard("cat");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.timer(400);
+        let (ex, ey) = center(&kb, "{enter}");
+        kb.touch_down(2, ex, ey, 410);
+        kb.touch_up(2, ex, ey, 440);
+        assert_eq!(kb.emoji_search, None);
+        for t in (450..=2900).step_by(50) {
+            kb.timer(t);
+        }
+        kb.touch_up(1, x, y, 2910);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+    }
+
+    #[test]
+    fn two_held_backspaces_that_close_the_search_spare_the_field() {
+        let mut kb = searching_keyboard("");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_down(2, x, y, 30);
+        // One late wakeup reports both fingers at once.
+        kb.timer(500);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search, None);
+    }
+
+    #[test]
+    fn a_letter_from_a_popup_goes_into_the_emoji_query() {
+        let mut kb = searching_keyboard("caf");
+        let (x, y) = center(&kb, "e");
+        kb.touch_down(1, x, y, 0);
+        kb.timer(400);
+        let p = kb.popup.as_ref().expect("long press opens the popup");
+        let Some(PopupItem::Text(letter)) = p.popup.selected.map(|i| p.items[i].clone()) else { panic!("no letter") };
+        kb.touch_up(1, x, y, 450);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search, Some(format!("caf{}", letter.to_lowercase())));
+    }
+
+    #[test]
+    fn closing_the_search_keeps_the_other_fingers() {
+        let mut kb = searching_keyboard("cat");
+        let (ex, ey) = center(&kb, "{enter}");
+        let (hx, hy) = center(&kb, "h");
+        kb.touch_down(1, ex, ey, 0);
+        kb.touch_down(2, hx, hy, 50);
+        kb.touch_up(1, ex, ey, 80);
+        assert_eq!(kb.emoji_search, None);
+        kb.touch_up(2, hx, hy, 120);
+        assert!(!sent_to_the_app(&mut kb).is_empty(), "the letter is typed");
+
+        let mut kb = searching_keyboard("cat");
+        let (sx, sy) = center(&kb, "{shift}");
+        kb.touch_down(1, sx, sy, 0);
+        assert_eq!(kb.shift, Shift::Once);
+        kb.touch_down(2, ex, ey, 50);
+        kb.touch_up(2, ex, ey, 80);
+        kb.touch_up(1, sx, sy, 120);
+        assert_eq!(kb.shift, Shift::Off, "a held shift ends with its finger");
+    }
+
+    #[test]
+    fn sliding_from_backspace_deletes_words_of_the_emoji_query() {
+        let mut kb = searching_keyboard("red big cat");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_motion(1, x - 20.0, y, 10);
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ cat"));
+        kb.touch_motion(1, x - 57.0, y, 20);
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ big cat"));
+        kb.touch_up(1, x - 57.0, y, 30);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search.as_deref(), Some("red "));
+        assert_eq!(kb.delete_preview, None);
+    }
+
+    #[test]
+    fn opening_the_search_ends_a_slide_that_began_before_it() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("correct horse", "", false, true);
+        let (ex, ey) = center(&kb, "{emoji}");
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, ex, ey, 0);
+        kb.touch_down(2, x, y, 10);
+        kb.touch_motion(2, x - 20.0, y, 20);
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ horse"));
+        kb.touch_up(1, ex, ey, 30);
+        assert!(kb.panel.is_some(), "the emoji panel opens");
+        kb.take_actions();
+        kb.panel_hit(PanelHit::Search);
+        assert_eq!(kb.delete_preview, None);
+        if let Some(q) = &mut kb.emoji_search {
+            q.push_str("cat");
+        }
+        kb.touch_up(2, x - 20.0, y, 40);
+
+        assert_eq!(sent_to_the_app(&mut kb), vec![]);
+        assert_eq!(kb.emoji_search.as_deref(), Some("cat"));
+    }
+
+    #[test]
+    fn a_field_that_turns_private_during_a_slide_hides_the_delete_preview() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("correct horse", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_motion(1, x - 20.0, y, 10);
+        assert_eq!(kb.delete_preview.as_deref(), Some("⌫ horse"));
+        kb.take_actions();
+
+        kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
+        assert_eq!(kb.delete_preview, None);
+
+        // The slide is over: nothing is deleted in the new field.
+        kb.touch_motion(1, x - 57.0, y, 20);
+        kb.touch_up(1, x - 57.0, y, 30);
+        assert_eq!(kb.delete_preview, None);
+        assert!(!kb.take_actions().iter().any(|a| matches!(a, Action::Ops(_))));
+    }
+
+    #[test]
+    fn a_layout_change_during_a_slide_hides_the_delete_preview() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("correct horse", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_motion(1, x - 20.0, y, 10);
+        kb.resize(720.0, true);
+        assert_eq!(kb.delete_preview, None);
+    }
+
+    #[test]
+    fn an_activation_keeps_other_strip_messages() {
+        let mut kb = test_keyboard(&["en"]);
+        let message = Some((crate::i18n::tr("voice-silent").to_string(), true));
+        // A held key is released, but it has no preview to clear.
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.strip_message = message.clone();
+        kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
+        assert_eq!(kb.strip_message, message);
+    }
+
+    #[test]
+    fn a_slide_cut_short_keeps_a_message_that_came_meanwhile() {
+        let mut kb = test_keyboard(&["en"]);
+        kb.surrounding("correct horse", "", false, true);
+        let (x, y) = center(&kb, "{backspace}");
+        kb.touch_down(1, x, y, 0);
+        kb.touch_motion(1, x - 20.0, y, 10);
+        kb.voice_event("error No microphone");
+        let message = Some(("No microphone".to_string(), true));
+        assert_eq!(kb.view(20).strip.message, Some(("⌫ horse".to_string(), true)));
+        kb.activate(FieldInfo { purpose: Purpose::Password, ..Default::default() });
+        assert_eq!(kb.view(30).strip.message, message);
+    }
+
+    #[test]
+    fn the_delete_preview_of_a_selection_names_no_words() {
+        for purpose in [Purpose::Normal, Purpose::Password] {
+            let mut kb = test_keyboard(&["en"]);
+            kb.activate(FieldInfo { purpose, ..Default::default() });
+            kb.surrounding("correct horse", "", true, true);
+            kb.handle_events(vec![TouchEvent::DeletePreview { words: 2 }]);
+            assert_eq!(kb.delete_preview.as_deref(), Some("⌫"), "{purpose:?}");
+        }
     }
 
     pub fn test_keyboard(layouts: &[&str]) -> Keyboard {
@@ -1878,7 +2286,7 @@ mod tests {
         assert!(!kb.input_loggable());
     }
 
-    fn tap(kb: &mut Keyboard, name: &str, t: u32) -> Vec<Action> {
+    pub fn tap(kb: &mut Keyboard, name: &str, t: u32) -> Vec<Action> {
         let (x, y) = center(kb, name);
         kb.touch_down(1, x, y, t);
         kb.touch_up(1, x, y, t + 40);
@@ -1948,5 +2356,279 @@ mod typing_tests {
             }
         }
         assert_eq!(last, "Hello");
+    }
+}
+
+/// Keys and pastes that change the client's text or cursor without the engine typing it.
+#[cfg(test)]
+mod client_edit_tests {
+    use super::tests::{tap, test_keyboard};
+    use super::*;
+    use glissando_lang::engine::Key;
+
+    /// A text field that follows the keyboard's actions.
+    struct Client {
+        before: String,
+        after: String,
+        preedit: String,
+        /// Tells the keyboard its text after every change.
+        reports: bool,
+    }
+
+    impl Client {
+        fn new(kb: &mut Keyboard, reports: bool) -> Client {
+            kb.activate(FieldInfo { multiline: true, ..FieldInfo::default() });
+            let mut c = Client { before: String::new(), after: String::new(), preedit: String::new(), reports };
+            c.follow(kb);
+            c
+        }
+
+        fn follow(&mut self, kb: &mut Keyboard) {
+            for a in kb.take_actions() {
+                match a {
+                    Action::Ops(ops) => ops.into_iter().for_each(|op| self.apply(op)),
+                    Action::Nav(NavKey::Left) => {
+                        if let Some(c) = self.before.pop() {
+                            self.after.insert(0, c);
+                        }
+                    }
+                    // To the end of the line above.
+                    Action::Nav(NavKey::Up) => {
+                        if let Some(i) = self.before.rfind('\n') {
+                            self.after.insert_str(0, &self.before.split_off(i));
+                        }
+                    }
+                    Action::Chord(ChordKey::Backspace, Mods { ctrl: true, alt: false }) => {
+                        self.apply(Op::Key(Key::BackspaceWord))
+                    }
+                    Action::Nav(_) | Action::Chord(..) => panic!("not modelled: {a:?}"),
+                    _ => {}
+                }
+            }
+            if self.reports {
+                kb.surrounding(&self.before, &self.after, false, true);
+            }
+        }
+
+        fn apply(&mut self, op: Op) {
+            match op {
+                Op::Commit(s) => {
+                    self.preedit.clear();
+                    self.before.push_str(&s);
+                }
+                Op::DeleteBefore { bytes, .. } => self.before.truncate(self.before.len() - bytes),
+                Op::Preedit(p) => self.preedit = p,
+                Op::Key(Key::Backspace) => {
+                    self.before.pop();
+                }
+                Op::Key(Key::BackspaceWord) => {
+                    let keep = self.before.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len();
+                    self.before.truncate(keep);
+                }
+                Op::Key(Key::Enter) => self.before.push('\n'),
+            }
+        }
+
+        fn tap(&mut self, kb: &mut Keyboard, key: &str) {
+            let t = kb.now + 1000;
+            let actions = tap(kb, key, t);
+            kb.actions.extend(actions);
+            self.follow(kb);
+        }
+
+        fn type_str(&mut self, kb: &mut Keyboard, s: &str) {
+            for c in s.chars() {
+                match c {
+                    ' ' => self.tap(kb, "{space}"),
+                    '\n' => self.tap(kb, "{enter}"),
+                    c => self.tap(kb, &c.to_string()),
+                }
+            }
+        }
+
+        /// Slide on the space bar.
+        fn slide(&mut self, kb: &mut Keyboard, dx: i32, dy: i32) {
+            kb.handle_events(vec![TouchEvent::TrackpadStart]);
+            self.follow(kb);
+            kb.handle_events(vec![TouchEvent::CursorMove { dx, dy }, TouchEvent::CursorEnd]);
+            self.follow(kb);
+        }
+
+        fn hit(&mut self, kb: &mut Keyboard, hit: PanelHit) {
+            kb.panel_hit(hit);
+            self.follow(kb);
+        }
+
+        fn text(&self) -> (String, &str) {
+            (format!("{}{}", self.before, self.preedit), &self.after)
+        }
+    }
+
+    /// Arrows and Ctrl in every field: the built-in layouts show them in
+    /// terminals only, but a local layout can place them anywhere.
+    fn keyboard_with_arrows() -> Keyboard {
+        let mut kb = test_keyboard(&["en"]);
+        let mut row = parse_row("{ctrl} {left} {up}").unwrap();
+        row.iter_mut().for_each(|k| k.width = 2.0);
+        let letters = kb.layouts[0].layers.get_mut("letters").unwrap();
+        letters.rows.insert(0, RowDef { keys: row, height: 0.82 });
+        kb.rebuild();
+        kb
+    }
+
+    #[test]
+    fn space_after_sliding_the_cursor_is_not_a_double_space() {
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "hello world ");
+            c.slide(&mut kb, -1, 0);
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text(), ("Hello world ".into(), " "), "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn space_after_sliding_to_another_line_is_not_a_double_space() {
+        // The text before the cursor is the same as when "one" was typed.
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "one\ntwo ");
+            c.slide(&mut kb, 0, -1);
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text().0, "One ", "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn space_after_an_arrow_key_is_not_a_double_space() {
+        for reports in [false, true] {
+            let mut kb = keyboard_with_arrows();
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "hello world ");
+            c.tap(&mut kb, "{left}");
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text(), ("Hello world ".into(), " "), "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn space_after_a_shortcut_is_not_a_double_space() {
+        for reports in [false, true] {
+            let mut kb = keyboard_with_arrows();
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "hello world ");
+            c.tap(&mut kb, "{ctrl}");
+            c.tap(&mut kb, "{backspace}");
+            assert_eq!(c.text().0, "Hello ");
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text().0, "Hello  ", "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn keys_after_sliding_away_from_unanswered_typing_act_at_the_cursor() {
+        for (key, expected) in [("{space}", "One "), ("{backspace}", "On")] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, true);
+            c.type_str(&mut kb, "one\n");
+            // The client falls behind until the cursor has moved.
+            c.reports = false;
+            c.type_str(&mut kb, "two ");
+            kb.handle_events(vec![TouchEvent::TrackpadStart, TouchEvent::CursorMove { dx: 0, dy: -1 }]);
+            c.reports = true;
+            c.follow(&mut kb);
+            c.tap(&mut kb, key);
+            assert_eq!(c.text().0, expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_late_report_after_a_cursor_key_does_not_turn_shift_on() {
+        let mut kb = test_keyboard(&["en"]);
+        let mut c = Client::new(&mut kb, true);
+        c.type_str(&mut kb, "hi. ");
+        // The client falls behind.
+        c.reports = false;
+        c.type_str(&mut kb, "bob");
+        assert_eq!(c.text().0, "Hi. Bob");
+        assert_eq!(kb.shift, Shift::Off);
+        // The cursor is at the end of the text and stays there.
+        kb.handle_events(vec![TouchEvent::TrackpadStart, TouchEvent::CursorMove { dx: 1, dy: 0 }]);
+        kb.take_actions();
+        kb.surrounding("Hi. ", "", false, true);
+        assert_eq!(kb.shift, Shift::Off);
+    }
+
+    #[test]
+    fn backspace_after_sliding_to_another_line_deletes_there() {
+        let mut kb = test_keyboard(&["en"]);
+        let mut c = Client::new(&mut kb, true);
+        c.type_str(&mut kb, "one\nthree");
+        c.slide(&mut kb, 0, -1);
+        c.tap(&mut kb, "{backspace}");
+        assert_eq!(c.text().0, "On");
+    }
+
+    #[test]
+    fn space_after_a_paste_is_not_a_double_space() {
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "hello ");
+            kb.open_panel(PanelKind::Clipboard);
+            c.hit(&mut kb, PanelHit::Paste("foo".into()));
+            kb.close_panel();
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text().0, "Hello foo ", "reports: {reports}");
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text().0, "Hello foo. ", "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn a_paste_from_the_panel_is_not_learned() {
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            kb.open_panel(PanelKind::Clipboard);
+            c.hit(&mut kb, PanelHit::Paste("swordfish".into()));
+            kb.close_panel();
+            c.type_str(&mut kb, " hello there ");
+            assert_eq!(c.text().0, "swordfish hello there ", "reports: {reports}");
+            let user = &kb.engine.langs[0].user;
+            assert!(!user.words.contains_key("swordfish"), "reports: {reports}");
+            let pairs: Vec<_> = user.bigrams.keys().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            assert_eq!(pairs, [("hello", "there")], "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn a_letter_after_a_paste_is_not_a_capital() {
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            assert_eq!(kb.shift, Shift::Once);
+            kb.open_panel(PanelKind::Clipboard);
+            c.hit(&mut kb, PanelHit::Paste("foo".into()));
+            kb.close_panel();
+            c.type_str(&mut kb, "b");
+            assert_eq!(c.text().0, "foob", "reports: {reports}");
+        }
+    }
+
+    #[test]
+    fn double_space_survives_opening_a_panel() {
+        for reports in [false, true] {
+            let mut kb = test_keyboard(&["en"]);
+            let mut c = Client::new(&mut kb, reports);
+            c.type_str(&mut kb, "hello ");
+            kb.open_panel(PanelKind::Clipboard);
+            c.follow(&mut kb);
+            kb.close_panel();
+            c.tap(&mut kb, "{space}");
+            assert_eq!(c.text().0, "Hello. ", "reports: {reports}");
+        }
     }
 }

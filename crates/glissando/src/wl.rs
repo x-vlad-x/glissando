@@ -1068,10 +1068,6 @@ impl App {
                     self.theme = Self::theme_for(&self.kb.config);
                     self.update_height();
                 }
-                Action::Paste(text) => {
-                    let ops = vec![Op::Commit(text)];
-                    self.apply_ops(ops);
-                }
                 Action::VoiceStart(lang) => self.voice_start(&lang),
                 Action::VoiceStop => self.voice_send("stop"),
                 Action::VoiceCancel => {

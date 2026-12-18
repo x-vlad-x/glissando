@@ -9,7 +9,7 @@ use glissando_core::text::{
     CasePattern, apply_case, case_pattern, chars_for_words_back, is_word_char, previous_words, sentence_start,
     tail_bytes, trailing_word,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 /// A text operation for the client application.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +149,8 @@ struct Undo {
     inserted: String,
     original: String,
     lang: Option<usize>,
+    /// `foreign` of the corrected word.
+    foreign: bool,
 }
 
 pub struct Engine {
@@ -176,6 +178,14 @@ pub struct Engine {
     /// A late surrounding-text report that matches one of them is an echo
     /// of our own typing, not an edit by the user.
     sent: VecDeque<(String, String)>,
+    /// The last report showed the text as our last edit left it, so no
+    /// report of an edit is still on its way.
+    answered: bool,
+    /// What `sent` held when the client got a key that it acts on itself
+    /// before it had answered our edits. A report that matches one of these
+    /// is either late or shows the cursor back at such a text, and cannot
+    /// tell which.
+    sent_before_key: VecDeque<(String, String)>,
     /// The client has a selection (anchor != cursor).
     selection: bool,
     /// The next surrounding-text report follows an edit whose result we
@@ -186,6 +196,12 @@ pub struct Engine {
     /// The composing word was reopened by backspace and has not been typed
     /// into since: it is the user's text and is not auto-corrected.
     reopened: bool,
+    /// Words the user typed, glided or dictated, in lower case. Only these
+    /// start a learned pair: any other text may have been pasted, also by the
+    /// app itself, and what is pasted must not reach the disk.
+    own_words: HashSet<String>,
+    /// The composing word was reopened from text that is not in `own_words`.
+    foreign: bool,
     /// The client reported the composing word as text before the cursor.
     /// Flutter keeps its preedit in the text it reports; phoc and Qt commit
     /// the preedit in place on a touch. The report looks the same, so the
@@ -230,11 +246,15 @@ impl Engine {
             context_known: false,
             context_fresh: false,
             sent: VecDeque::new(),
+            answered: false,
+            sent_before_key: VecDeque::new(),
             selection: false,
             trust_next: false,
             suggestions: Vec::new(),
             undo: None,
             reopened: false,
+            own_words: HashSet::new(),
+            foreign: false,
             shown: None,
             auto_space: false,
             last_was_space: false,
@@ -283,6 +303,8 @@ impl Engine {
         self.context_known = false;
         self.context_fresh = false;
         self.sent.clear();
+        self.answered = false;
+        self.sent_before_key.clear();
         self.selection = false;
         self.trust_next = false;
     }
@@ -294,6 +316,7 @@ impl Engine {
         self.inputs.clear();
         self.undo = None;
         self.reopened = false;
+        self.foreign = false;
         self.shown = None;
         self.auto_space = false;
         self.last_was_space = false;
@@ -315,6 +338,28 @@ impl Engine {
     /// on a touch, or a client that only moved its cursor rectangle).
     pub fn client_changed(&mut self) {
         self.context_stale();
+    }
+
+    /// The client gets a key that it acts on itself, such as an arrow or a
+    /// shortcut. The text before the cursor can then be one we typed earlier
+    /// (the end of the line above, or the words left by Ctrl+Backspace), so
+    /// its report must not pass for a late echo of that typing. Nor may a
+    /// report that really is late vouch for the cursor.
+    pub fn client_key(&mut self) {
+        self.context_stale();
+        if self.answered {
+            self.sent.clear();
+            return;
+        }
+        self.remember_sent();
+        for state in self.sent.drain(..) {
+            // A slide sends many keys with nothing typed between them.
+            if self.sent_before_key.back() != Some(&state) {
+                self.sent_before_key.push_back(state);
+            }
+        }
+        let excess = self.sent_before_key.len().saturating_sub(SENT_KEEP);
+        self.sent_before_key.drain(..excess);
     }
 
     /// Surrounding text reported by the client; `selection` when the anchor
@@ -343,6 +388,11 @@ impl Engine {
             }
             return false;
         }
+        let matches = |(b, a): &(String, String)| same_before(before, b) && same_after(after, a);
+        let before_key = self.sent_before_key.iter().any(matches);
+        if !before_key {
+            self.sent_before_key.clear();
+        }
         let echo = if same_before(before, &self.before) && same_after(after, &self.after) {
             if before.len() > self.before.len() {
                 self.before = keep_tail(before);
@@ -352,6 +402,7 @@ impl Engine {
             }
             // The word is not in the text: it is still a preedit.
             self.shown = None;
+            self.answered = true;
             true
         } else if self.word_before_cursor(before, after) {
             // The text without the word is what the client has once the
@@ -360,11 +411,13 @@ impl Engine {
             self.shown = Some(self.composing.clone());
             true
         } else {
-            self.sent.iter().any(|(b, a)| same_before(before, b) && same_after(after, a))
+            // One from before a cursor key is most likely late. It does not
+            // change our copy, and does not vouch for the cursor either.
+            before_key || self.sent.iter().any(matches)
         };
         if echo {
             if reply {
-                self.context_fresh = true;
+                self.context_fresh = !before_key;
             } else {
                 self.context_stale();
             }
@@ -423,6 +476,7 @@ impl Engine {
         self.context_known = true;
         self.sent.clear();
         self.remember_sent();
+        self.answered = true;
     }
 
     fn remember_with_preedit(&mut self) {
@@ -435,6 +489,7 @@ impl Engine {
     }
 
     fn push_sent(&mut self, before: String, after: String) {
+        self.answered = false;
         if self.sent.back().map(|(b, a)| *b == before && *a == after).unwrap_or(false) {
             return;
         }
@@ -521,6 +576,9 @@ impl Engine {
     }
 
     fn finish_batch(&mut self, mut ops: Vec<Op>) -> Vec<Op> {
+        if self.composing.is_empty() {
+            self.foreign = false;
+        }
         if self.use_preedit() && !self.composing.is_empty() {
             // A client that keeps the preedit in its text reports this.
             self.remember_with_preedit();
@@ -547,10 +605,24 @@ impl Engine {
         self.active.iter().any(|&i| self.langs[i].knows(w))
     }
 
-    fn learn(&mut self, word: &str, prev: Option<&str>, lang: Option<usize>) {
-        if !self.settings.learn || self.private() || word.is_empty() {
+    /// The user kept a word against the suggestions: store it so it is not
+    /// corrected again. This is learning too, so it obeys the same switch.
+    fn insist(&mut self, word: &str) {
+        if !self.settings.learn || self.private() {
             return;
         }
+        for &i in &self.active.clone() {
+            self.langs[i].user.insist(word);
+        }
+    }
+
+    fn learn(&mut self, word: &str, prev: Option<&str>, lang: Option<usize>) {
+        let foreign = std::mem::take(&mut self.foreign);
+        if foreign || !self.settings.learn || self.private() || word.is_empty() {
+            return;
+        }
+        let prev = prev.filter(|p| self.is_own_word(p));
+        self.own_words.insert(own_key(word));
         let known: Vec<bool> = self.active.iter().map(|&i| self.langs[i].knows(word)).collect();
         self.detector.observe(&known);
         let target =
@@ -572,6 +644,10 @@ impl Engine {
         }
     }
 
+    fn is_own_word(&self, word: &str) -> bool {
+        self.own_words.contains(&own_key(word))
+    }
+
     pub fn save_user_data(&mut self) {
         for l in self.langs.iter_mut() {
             if let Err(e) = l.user.save() {
@@ -581,6 +657,7 @@ impl Engine {
     }
 
     pub fn clear_user_data(&mut self) {
+        self.own_words.clear();
         for l in self.langs.iter_mut() {
             l.user.clear();
         }
@@ -732,7 +809,7 @@ impl Engine {
         }
         let prev = self.prev_word_before(&out);
         if out != typed {
-            self.undo = Some(Undo { inserted: out.clone(), original: typed, lang: None });
+            self.undo = Some(Undo { inserted: out.clone(), original: typed, lang: None, foreign: self.foreign });
         } else {
             self.undo = None;
         }
@@ -740,13 +817,29 @@ impl Engine {
         Some(out)
     }
 
-    /// Insert text verbatim (emoji, clipboard): finishes the composing word first.
+    /// Insert text verbatim (emoji, dictation): finishes the composing word first.
     pub fn insert_raw(&mut self, text: &str) -> Vec<Op> {
         let ops = self.insert_raw_ops(text);
+        if self.settings.learn && !self.private() {
+            self.own_words.extend(words_of(text));
+        }
+        self.replace_shown(ops)
+    }
+
+    /// Insert text from the clipboard. Its words are not learned.
+    pub fn paste(&mut self, text: &str) -> Vec<Op> {
+        let ops = self.insert_raw_ops(text);
+        for w in words_of(text) {
+            self.own_words.remove(&w);
+        }
         self.replace_shown(ops)
     }
 
     fn insert_raw_ops(&mut self, text: &str) -> Vec<Op> {
+        if self.selection && self.composing.is_empty() {
+            // The client replaces the selection with whatever we send.
+            self.trust_next = true;
+        }
         let mut ops = self.commit_composing();
         // commit_composing ends with a preedit reset; append after it.
         self.commit(text, &mut ops);
@@ -789,6 +882,7 @@ impl Engine {
                 self.kind = Composing::Typed;
                 self.undo = None;
                 self.auto_space = false;
+                self.foreign = false;
             }
             self.reopened = false;
             self.composing.push(c);
@@ -894,7 +988,7 @@ impl Engine {
     fn backspace_ops(&mut self) -> Vec<Op> {
         let mut ops = Vec::new();
         self.last_was_space = false;
-        if self.selection && self.composing.is_empty() {
+        if self.deletes_selection() {
             return self.delete_selection();
         }
         if !self.composing.is_empty() {
@@ -921,11 +1015,12 @@ impl Engine {
             // Revert the auto-correction and keep the original word.
             let n = u.inserted.chars().count();
             self.delete_before(n, &mut ops);
-            for &i in &self.active.clone() {
-                self.langs[i].user.insist(&u.original);
+            if !u.foreign {
+                self.insist(&u.original);
             }
             let _ = u.lang;
             self.recompose(&u.original, &mut ops);
+            self.foreign = u.foreign;
             return self.finish_batch(ops);
         }
         if self.auto_space && self.before.ends_with(' ') {
@@ -936,6 +1031,7 @@ impl Engine {
                 let n = w.chars().count();
                 self.delete_before(n, &mut ops);
                 self.recompose(&w, &mut ops);
+                self.foreign = !self.is_own_word(&w);
             }
             return self.finish_batch(ops);
         }
@@ -948,6 +1044,7 @@ impl Engine {
                 let mut w2 = w.clone();
                 w2.pop();
                 self.recompose(&w2, &mut ops);
+                self.foreign = !self.is_own_word(&w);
                 return self.finish_batch(ops);
             }
         }
@@ -980,6 +1077,12 @@ impl Engine {
         ops
     }
 
+    /// Backspace deletes the selection in the app, not the text before the
+    /// cursor.
+    pub fn deletes_selection(&self) -> bool {
+        self.selection && self.composing.is_empty()
+    }
+
     fn after_is_boundary(&self) -> bool {
         self.after.chars().next().map(|c| !is_word_char(c)).unwrap_or(true)
     }
@@ -990,6 +1093,7 @@ impl Engine {
         self.inputs = word.chars().map(|c| self.spatial.input_char(c, None)).collect();
         self.undo = None;
         self.reopened = true;
+        self.foreign = false;
         self.auto_space = false;
     }
 
@@ -1004,7 +1108,7 @@ impl Engine {
         let mut ops = Vec::new();
         // A space left before the deleted words is not the first of a pair.
         self.last_was_space = false;
-        if self.selection && self.composing.is_empty() {
+        if self.deletes_selection() {
             return self.delete_selection();
         }
         if !self.composing.is_empty() {
@@ -1063,9 +1167,9 @@ impl Engine {
     }
 
     /// Preview for the backspace glide: the text that would be deleted, if
-    /// it is known and may be shown.
+    /// it is known and may be shown. The text of a selection is not known.
     pub fn delete_preview(&self, n: u32) -> Option<String> {
-        if self.private() {
+        if self.private() || self.deletes_selection() {
             return None;
         }
         if !self.context_ok() {
@@ -1106,10 +1210,8 @@ impl Engine {
             }
             self.commit(&s.text, &mut ops);
             let prev = self.prev_word_before(&s.text);
-            if s.kind == SuggestionKind::Verbatim {
-                for &i in &self.active.clone() {
-                    self.langs[i].user.insist(&s.text);
-                }
+            if s.kind == SuggestionKind::Verbatim && !self.foreign {
+                self.insist(&s.text);
             }
             self.learn(&s.text, prev.as_deref(), None);
         }
@@ -1160,6 +1262,7 @@ impl Engine {
         let cased: Vec<String> = cands.iter().map(|c| case_for(c, pattern)).collect();
         self.kind = Composing::Swipe;
         self.composing = cased[0].clone();
+        self.foreign = false;
         self.inputs.clear();
         if !self.use_preedit() {
             let c = self.composing.clone();
@@ -1239,6 +1342,15 @@ fn same_after(a: &str, b: &str) -> bool {
 fn keep_tail(s: &str) -> String {
     let n = s.chars().count();
     if n <= CONTEXT_KEEP { s.to_string() } else { s.chars().skip(n - CONTEXT_KEEP).collect() }
+}
+
+/// A word as kept in `own_words`.
+fn own_key(word: &str) -> String {
+    word.trim_matches(['\'', '’', '-']).to_lowercase()
+}
+
+fn words_of(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c| !is_word_char(c)).map(own_key).filter(|w| !w.is_empty())
 }
 
 fn double_space_applies(before: &str) -> bool {
@@ -1762,6 +1874,18 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_has_no_word_preview() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "hello world ");
+        assert!(!e.deletes_selection());
+        e.set_surrounding("hello world ", "", true, true);
+        assert!(e.deletes_selection());
+        assert_eq!(e.delete_preview(1), None, "the words before the cursor stay");
+        assert_eq!(e.delete_words(2), vec![Op::Preedit(String::new()), Op::Key(Key::Backspace)]);
+    }
+
+    #[test]
     fn delete_words_glide() {
         let mut e = engine();
         let mut d = Doc::default();
@@ -1822,6 +1946,223 @@ mod tests {
         assert_eq!(e.delete_words(1), vec![Op::Preedit(String::new()), Op::Key(Key::Backspace)]);
         e.set_surrounding("hello ", "", false, true);
         assert_eq!(e.space(), vec![Op::Commit(" ".into()), Op::Preedit(String::new())]);
+    }
+
+    #[test]
+    fn a_report_from_before_a_client_key_is_not_trusted() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "ab cd");
+        e.commit_composing();
+        e.client_key();
+        // The client answers an edit from before the key.
+        e.set_surrounding("ab", "", false, true);
+        assert!(e.backspace().contains(&Op::Key(Key::Backspace)));
+    }
+
+    #[test]
+    fn the_commit_sent_with_a_client_key_does_not_vouch_for_the_cursor() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "hello");
+        e.commit_composing();
+        e.client_key();
+        e.set_surrounding("hello", "", false, true);
+        assert!(e.backspace().contains(&Op::Key(Key::Backspace)));
+        // A text that is new since the key shows where the cursor is.
+        e.set_surrounding("hel", "o", false, true);
+        assert!(e.context_ok());
+    }
+
+    #[test]
+    fn a_report_after_a_client_key_is_trusted_when_every_edit_was_answered() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "we go ");
+        e.set_surrounding("we go ", "", false, true);
+        // The cursor is at the end of the text and stays there.
+        for _ in 0..3 {
+            e.client_key();
+            assert!(!e.context_ok());
+            e.set_surrounding("we go ", "", false, true);
+            assert!(e.context_ok());
+        }
+        d.apply(&e.delete_words(1));
+        assert_eq!(d.shown(), "we ");
+    }
+
+    #[test]
+    fn a_late_report_after_a_long_slide_is_not_trusted() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "one\ntwo ");
+        for _ in 0..2 * SENT_KEEP {
+            e.client_key();
+        }
+        e.set_surrounding("one", "", false, true);
+        assert!(e.backspace().contains(&Op::Key(Key::Backspace)));
+    }
+
+    #[test]
+    fn backspace_after_inserting_over_a_selection_deletes_one_letter() {
+        let mut e = engine();
+        let mut d = Doc { text: "Hello world".into(), ..Doc::default() };
+        e.set_surrounding("Hello world", "", false, true);
+        // "world" is selected and replaced with the same word.
+        e.set_surrounding("Hello world", "", true, true);
+        e.insert_raw("world");
+        e.set_surrounding("Hello world", "", false, true);
+        d.apply(&e.backspace());
+        assert_eq!(d.shown(), "Hello worl");
+    }
+
+    /// Everything the personal dictionary holds: words and both halves of pairs.
+    fn learned(e: &Engine) -> Vec<String> {
+        let user = &e.langs[0].user;
+        let pairs = user.bigrams.keys().flat_map(|(a, b)| [a.clone(), b.clone()]);
+        user.words.keys().cloned().chain(pairs).collect()
+    }
+
+    #[test]
+    fn nothing_is_stored_with_personalization_off() {
+        let mut e = engine();
+        e.settings.learn = false;
+        let mut d = Doc::default();
+        // Undo of an autocorrection.
+        type_str(&mut e, &mut d, "Helo \u{8}");
+        assert_eq!(e.composing(), "Helo");
+        type_str(&mut e, &mut d, " ");
+        // The typed word picked from the suggestions.
+        type_str(&mut e, &mut d, "glissando");
+        let i = e.suggestions().iter().position(|s| s.kind == SuggestionKind::Verbatim).unwrap();
+        d.apply(&e.pick(i));
+        assert_eq!(d.shown(), "Helo glissando ");
+        assert_eq!(learned(&e), Vec::<String>::new());
+    }
+
+    fn has_pair(e: &Engine, a: &str, b: &str) -> bool {
+        e.langs[0].user.bigrams.contains_key(&(a.to_string(), b.to_string()))
+    }
+
+    #[test]
+    fn a_pasted_word_is_not_learned_as_half_of_a_pair() {
+        for reports in [true, false] {
+            let mut e = engine();
+            let mut d = Doc::default();
+            if !reports {
+                e.set_field(FieldInfo::default());
+            }
+            type_str(&mut e, &mut d, "the ");
+            d.apply(&e.paste("Swordfish"));
+            if reports {
+                e.set_surrounding("the Swordfish", "", false, true);
+            }
+            type_str(&mut e, &mut d, " hello there ");
+            assert_eq!(d.shown(), "the Swordfish hello there ");
+            assert!(!learned(&e).iter().any(|w| w.eq_ignore_ascii_case("swordfish")), "reports: {reports}");
+            assert!(has_pair(&e, "hello", "there"), "typed words are still paired");
+        }
+    }
+
+    #[test]
+    fn a_word_pasted_by_the_app_is_not_learned_as_half_of_a_pair() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        e.set_surrounding("Swordfish ", "", false, false);
+        type_str(&mut e, &mut d, "hello ");
+        assert!(!has_pair(&e, "swordfish", "hello"));
+    }
+
+    #[test]
+    fn a_word_typed_onto_a_paste_is_not_learned_as_half_of_a_pair() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        d.apply(&e.paste("sword"));
+        type_str(&mut e, &mut d, "fish hello ");
+        assert_eq!(d.shown(), "swordfish hello ");
+        assert!(!has_pair(&e, "swordfish", "hello"));
+    }
+
+    #[test]
+    fn a_pasted_word_reopened_by_backspace_is_not_learned() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "the ");
+        d.apply(&e.paste("swordfish"));
+        e.set_surrounding("the swordfish", "", false, true);
+        type_str(&mut e, &mut d, "\u{8}");
+        assert_eq!(e.composing(), "swordfis");
+        type_str(&mut e, &mut d, "t hello ");
+        assert!(!learned(&e).iter().any(|w| w.starts_with("sword")), "{:?}", learned(&e));
+    }
+
+    #[test]
+    fn pasting_a_word_typed_before_does_not_pair_it() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "Good. ");
+        d.apply(&e.paste("good "));
+        type_str(&mut e, &mut d, "hello ");
+        assert!(!has_pair(&e, "good", "hello"));
+        type_str(&mut e, &mut d, "good there ");
+        assert!(has_pair(&e, "good", "there"), "typed again");
+    }
+
+    #[test]
+    fn a_pasted_word_kept_from_the_suggestions_is_not_learned() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "the ");
+        d.apply(&e.paste("helpo"));
+        e.set_surrounding("the helpo", "", false, true);
+        type_str(&mut e, &mut d, "\u{8}o");
+        let idx = e.suggestions().iter().position(|s| s.kind == SuggestionKind::Verbatim).unwrap();
+        d.apply(&e.pick(idx));
+        type_str(&mut e, &mut d, "there ");
+        assert_eq!(d.shown(), "the helpo there ");
+        assert!(!learned(&e).iter().any(|w| w == "helpo"), "{:?}", learned(&e));
+    }
+
+    #[test]
+    fn a_pasted_word_is_not_learned_by_undoing_its_correction() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "the ");
+        d.apply(&e.paste("helo"));
+        e.set_surrounding("the helo", "", false, true);
+        type_str(&mut e, &mut d, "\u{8}o ");
+        assert_eq!(d.shown(), "the hello ", "corrected");
+        e.set_surrounding("the hello ", "", false, true);
+        type_str(&mut e, &mut d, "\u{8}");
+        assert_eq!(d.shown(), "the helo", "undone");
+        type_str(&mut e, &mut d, " there ");
+        assert_eq!(d.shown(), "the helo there ");
+        assert!(!learned(&e).iter().any(|w| w == "helo"), "{:?}", learned(&e));
+    }
+
+    #[test]
+    fn a_word_picked_after_deleting_a_pasted_one_is_learned() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        type_str(&mut e, &mut d, "good ");
+        d.apply(&e.paste("swordfish"));
+        e.set_surrounding("good swordfish", "", false, true);
+        d.apply(&e.backspace());
+        assert_eq!(e.composing(), "swordfis");
+        d.apply(&e.delete_words(1));
+        assert_eq!(d.shown(), "good ");
+        let idx = e.suggestions().iter().position(|s| s.text == "morning").unwrap();
+        d.apply(&e.pick(idx));
+        assert!(has_pair(&e, "good", "morning"));
+    }
+
+    #[test]
+    fn a_dictated_word_is_paired_with_the_next() {
+        let mut e = engine();
+        let mut d = Doc::default();
+        d.apply(&e.insert_raw("good "));
+        type_str(&mut e, &mut d, "morning ");
+        assert!(has_pair(&e, "good", "morning"));
     }
 
     #[test]
