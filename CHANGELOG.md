@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.0.0-rc.6 – sixth release candidate
+
+A held Backspace repeats in Telegram Desktop, reported from an FLX1s+, and no
+longer deletes text behind the emoji search or in the next field.
 
 - Holding Backspace repeats in Telegram Desktop, sliding on the space bar
   moves the cursor further than one character, and the symbols stay open
