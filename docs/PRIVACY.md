@@ -13,7 +13,8 @@ glissando is private by construction:
 * **No logging of typed text.** Both debug switches are off by default. A
   non-empty `GLISSANDO_DEBUG` logs state changes only: activate, surface size,
   frame times, the id of the focused app, navigation keys, modifier chords
-  without their key, and the byte length of the word being composed.
+  without their key, the byte length of the word being composed, and content
+  hint bits and purposes the keyboard does not know, as numbers.
   `GLISSANDO_DEBUG_INPUT`, when set to anything, also logs touch coordinates and
   key numbers. Typed text can be worked out from those, so use it only in test
   sessions. It logs nothing in sensitive fields, and no packaged unit or script

@@ -120,6 +120,16 @@ macro_rules! dlog {
     ($($t:tt)*) => { if debug() { eprintln!("glissando: {}", format!($($t)*)); } };
 }
 
+/// The hints we know, and the bits we do not. One unknown bit makes the
+/// bindings reject the whole value, and a field must not stop being private
+/// because its app also set a newer hint.
+fn split_hints(hint: WEnum<ContentHint>) -> (ContentHint, u32) {
+    match hint {
+        WEnum::Value(known) => (known, 0),
+        WEnum::Unknown(raw) => (ContentHint::from_bits_truncate(raw), raw & !ContentHint::all().bits()),
+    }
+}
+
 struct Buffer {
     wl: wl_buffer::WlBuffer,
     map: memmap2::MmapMut,
@@ -1835,7 +1845,16 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for App {
             // compares the text instead.
             Event::TextChangeCause { .. } => {}
             Event::ContentType { hint, purpose } => {
-                app.im_pending.hint = hint.into_result().unwrap_or(ContentHint::empty());
+                let (known, unknown) = split_hints(hint);
+                if unknown != 0 {
+                    dlog!("unknown content hint bits {unknown:#x}");
+                }
+                app.im_pending.hint = known;
+                // An unknown purpose counts as normal: privacy comes from the
+                // hints, and password and PIN are known.
+                if let WEnum::Unknown(raw) = purpose {
+                    dlog!("unknown content purpose {raw}");
+                }
                 app.im_pending.purpose = purpose.into_result().ok();
             }
             Event::Done => app.im_done(),
@@ -1969,7 +1988,7 @@ fn owned_fd_from_raw(fd: i32) -> OwnedFd {
 #[cfg(test)]
 mod tests {
     use super::{ContentHint, ContentPurpose, ImState, KeysSent, MOD_ALT, MOD_CTRL, REPLY_WINDOW, VkKey};
-    use super::{SETTLE_INTERVAL, SETTLE_REPAINTS, SETTLE_TRIES, Settle, debug_flag};
+    use super::{SETTLE_INTERVAL, SETTLE_REPAINTS, SETTLE_TRIES, Settle, WEnum, debug_flag, split_hints};
     use std::cell::Cell;
     use std::ffi::OsStr;
     use std::rc::Rc;
@@ -2160,6 +2179,23 @@ mod tests {
             s
         });
         assert_eq!(count.get(), SETTLE_REPAINTS);
+    }
+
+    #[test]
+    fn unknown_hint_bits_leave_the_known_ones() {
+        // As the bindings decode the value of a `content_type` event.
+        let split = |raw: u32| split_hints(WEnum::from(raw));
+        let new = 1 << 31;
+        for private in [ContentHint::HiddenText, ContentHint::SensitiveData] {
+            assert_eq!(split(private.bits()), (private, 0));
+            assert_eq!(split(private.bits() | new), (private, new));
+        }
+        assert_eq!(split(new), (ContentHint::empty(), new));
+        assert_eq!(split(0), (ContentHint::empty(), 0));
+        // Version 2 of text-input-v3, which phoc 0.58 offers, adds these.
+        let v2 = ContentHint::OnScreenInputProvided | ContentHint::NoEmoji | ContentHint::PreeditShown;
+        assert_eq!(v2.bits(), 0x1c00);
+        assert_eq!(split(v2.bits()), (v2, 0));
     }
 
     #[test]
